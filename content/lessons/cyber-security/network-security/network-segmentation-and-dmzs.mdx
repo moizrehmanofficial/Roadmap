@@ -1,0 +1,853 @@
+---
+title: "Network Segmentation and DMZs"
+summary: "A flat network lets one compromised machine talk to every other, so attackers move from a phished laptop to the database in a few steps. Segmentation splits the network into zones with a firewall deciding exactly which flows may cross, and a DMZ holds internet-facing servers in a zone of their own between the internet and everything internal. Learn from zero zones, VLANs and subnets, the DMZ pattern, east-west versus north-south traffic, microsegmentation, and how segmentation shrinks the blast radius. Then build a four-zone lab with a router namespace and nftables, compare a reachability matrix for a flat and a segmented design, and compute with a graph search how far an attacker could pivot from a compromised web server or laptop in each. Includes a zone policy evaluator and finding unused firewall rules from flow logs. Verified with nftables, network namespaces and Python 3.13."
+level: intermediate
+minutes: 35
+prerequisites: ["Firewalls, IDS and IPS", "Routing, NAT and Gateways"]
+tags: ["security", "networking", "segmentation", "DMZ", "zero trust"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+In a **flat network**, every device can reach every other device. That's convenient, and it's exactly what attackers want: once they compromise one laptop or one web server, they can scan and attack everything else, a process called **lateral movement**. **Network segmentation** divides the network into **zones** (usually separate subnets or **VLANs**) and puts a **firewall** or router with filtering rules between them, so traffic crosses a boundary only if a rule allows that specific flow. A classic design has an **internet** zone (untrusted), a **DMZ** (demilitarised zone) for servers the internet must reach, such as the public website and mail gateway, a **server** zone for databases and internal applications, a **staff** zone for laptops, and a **management** zone for admin tools. The key DMZ rule: the internet may reach the DMZ only on the published ports, and the DMZ may reach the inside **only** for the exact connections it needs, such as the web server to the database on one port, so a compromised public server doesn't hand over the internal network. Traffic entering or leaving the organisation is **north-south**; traffic between internal systems is **east-west**, and that's where segmentation stops lateral movement. **Microsegmentation** takes the idea down to individual workloads (each app or container gets its own rules), and fits naturally with **zero trust**. The payoff is a smaller **blast radius**: a breach stays contained to one zone, and blocked attempts at a boundary are a clear signal for detection.
+</En>
+<Ur>
+**Flat network** me har device har doosre device tak pohanch sakta. Ye aasan hai, aur bilkul wahi jo hamla awar chahte: ek laptop ya ek web server compromise karne ke baad woh baqi sab ko scan kar ke hamla kar sakte, jise **lateral movement** kehte hain. **Network segmentation** network ko **zones** (aam tor par alag subnets ya **VLANs**) me baantta aur un ke darmiyan **firewall** ya filtering rules wala router rakhta, taa ke traffic hadd sirf tab paar kare jab koi rule us khaas flow ki ijazat de. Mashhoor design me **internet** zone (ghair bharosa), un servers ke liye **DMZ** (demilitarised zone) jin tak internet ko pohanchna hai, jaise public website aur mail gateway, databases aur andaruni applications ke liye **server** zone, laptops ke liye **staff** zone, aur admin tools ke liye **management** zone hota hai. DMZ ka bunyadi qaida: internet DMZ tak sirf shaya kiye ports par pohanche, aur DMZ andar **sirf** un khaas connections ke liye pohanche jo use chahiyen, jaise ek port par web server se database, taa ke compromise public server andaruni network na de de. Idare me aane ya jane wali traffic **north-south** hai; andaruni systems ke darmiyan traffic **east-west** hai, aur yahin segmentation lateral movement rokti hai. **Microsegmentation** is khayal ko alag alag workloads tak le jati (har app ya container ke apne rules), aur qudrati tor par **zero trust** se milti hai. Faida chhota **blast radius** hai: breach ek zone tak mehdood rehta, aur hadd par roki koshishen detection ke liye wazeh ishara hain.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Zone | Contains | Typical inbound rule |
+| --- | --- | --- |
+| **Internet** | everything outside | untrusted, nothing inside trusts it |
+| **DMZ** | public web, mail gateway, reverse proxy | internet to 80/443 (and 25 for mail) only |
+| **Servers** | databases, internal apps, file servers | only from specific DMZ hosts and apps, specific ports |
+| **Staff** | laptops, desktops | no inbound from other zones |
+| **Management** | jump hosts, admin consoles, backups | only from admins with MFA; reaches everything for admin |
+| **Guest / IoT** | visitor devices, cameras, printers | internet only, isolated from the rest |
+
+| Term | Meaning |
+| --- | --- |
+| **North-south** | traffic into or out of the organisation |
+| **East-west** | traffic between internal systems |
+| **Microsegmentation** | rules per workload, not per subnet |
+
+</En>
+<Ur>
+
+| Zone | Is me | Aam andar aane ka rule |
+| --- | --- | --- |
+| **Internet** | bahar ki har cheez | ghair bharosa, andar koi us par bharosa nahi karta |
+| **DMZ** | public web, mail gateway, reverse proxy | internet se sirf 80/443 (aur mail ke liye 25) |
+| **Servers** | databases, andaruni apps, file servers | sirf khaas DMZ hosts aur apps se, khaas ports par |
+| **Staff** | laptops, desktops | doosre zones se andar kuch nahi |
+| **Management** | jump hosts, admin consoles, backups | sirf MFA wale admins se; admin ke liye sab tak pohanch |
+| **Guest / IoT** | mehman devices, cameras, printers | sirf internet, baqi se alag |
+
+| Lafz | Matlab |
+| --- | --- |
+| **North-south** | idare me aane ya bahar jane wali traffic |
+| **East-west** | andaruni systems ke darmiyan traffic |
+| **Microsegmentation** | subnet ke bajaye har workload ke rules |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Most serious breaches involve lateral movement after the first foothold; segmentation blocks those paths.
+- A compromised public server in a DMZ can't directly reach staff laptops or backups.
+- Standards such as PCI DSS reduce audit scope when card data sits in its own segment.
+
+</En>
+<Ur>
+
+- Zyada tar sangeen breaches pehle qadam ke baad lateral movement shamil karte; segmentation woh raaste rokti hai.
+- DMZ me compromise public server seedha staff laptops ya backups tak nahi pohanch sakta.
+- PCI DSS jaise standards audit ka daira kam karte jab card data apne segment me ho.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Segment |
+| --- | --- |
+| Public website or API | put it in a DMZ, allow only its ports in and its database out |
+| Databases and file servers | server zone, reachable only from the apps that use them |
+| Admin access | management zone with jump hosts; no admin protocols from staff zones |
+| Backups | their own zone, write-only from servers, no access from staff |
+| Cameras, printers, building systems | IoT zone, no route to servers |
+| Cloud | VPCs and subnets with security groups per tier, private subnets for data |
+
+</En>
+<Ur>
+
+| Halat | Segment |
+| --- | --- |
+| Public website ya API | DMZ me rakhein, andar sirf us ke ports aur bahar sirf us ka database |
+| Databases aur file servers | server zone, sirf unhe istemal karne wali apps se pohanch |
+| Admin access | jump hosts wala management zone; staff zones se admin protocols nahi |
+| Backups | apna zone, servers se sirf likhna, staff se koi pohanch nahi |
+| Cameras, printers, building systems | IoT zone, servers tak koi route nahi |
+| Cloud | har tier ke security groups wale VPCs aur subnets, data ke liye private subnets |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+          internet
+             |  80/443 only
+        [ firewall ]---- DMZ: web 10.60.2.10
+             |  web -> db:5432 only
+   servers: db 10.60.3.20        staff: laptops 10.60.4.0/24 (-> DMZ web only)
+   (default deny between every pair of zones; log what is dropped)
+```
+
+</En>
+<Ur>
+
+```text
+          internet
+             |  80/443 only
+        [ firewall ]---- DMZ: web 10.60.2.10
+             |  web -> db:5432 only
+   servers: db 10.60.3.20        staff: laptops 10.60.4.0/24 (-> DMZ web only)
+   (default deny between every pair of zones; log what is dropped)
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a ship with watertight compartments**.
+
+- A ship with one big open hull sinks if water gets in anywhere. That's a **flat network**: one breach floods everything.
+- A ship divided into **compartments** with sealed doors survives a hole in one: the water stays in that section. Each **zone** is a compartment.
+- The **doors** between compartments are the firewall rules: each opens only for the crew who need to pass, and only in the direction they need.
+- The **DMZ** is the deck where cargo is loaded from the dock: open to the outside by design, but with no open hatch straight down to the engine room.
+
+</En>
+<Ur>
+
+**Pani band khanon wala jahaz** socheyn.
+
+- Ek bare khule dhanche wala jahaz kahin se bhi pani aane par doob jata. Ye **flat network** hai: ek breach sab dubo deta.
+- Band darwazon wale **khanon** me bata jahaz ek suraakh jhel jata: pani usi hisse me rehta. Har **zone** ek khana hai.
+- Khanon ke darmiyan **darwaze** firewall rules hain: har ek sirf un crew ke liye khulta jinhe guzarna hai, aur sirf us simt me jo zaroori ho.
+- **DMZ** woh deck hai jahan bandargah se saman lada jata: design ke mutabiq bahar ke liye khula, lekin engine room tak seedha koi khula hatch nahi.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Flat network** | Everything can reach everything | one office LAN |
+| **Segment / zone** | Group of systems with shared trust | servers zone |
+| **VLAN** | Logical network on shared switches | VLAN 30 for servers |
+| **DMZ** | Zone for internet-facing servers | public web server |
+| **Lateral movement** | Moving from one compromised host to others | laptop to database |
+| **North-south traffic** | In and out of the organisation | internet to web |
+| **East-west traffic** | Between internal systems | web to db |
+| **Microsegmentation** | Per-workload rules | each app's own policy |
+| **Jump host** | Hardened server admins go through | admin-jump |
+| **Blast radius** | What one compromise can reach | one zone vs all |
+| **Inter-zone policy** | Rules between pairs of zones | DMZ to servers: 5432 |
+| **Flow logs** | Records of allowed and denied connections | VPC flow logs |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Flat network** | Sab kuch sab tak pohanche | ek office LAN |
+| **Segment / zone** | Mushtarka bharose wale systems ka group | servers zone |
+| **VLAN** | Mushtarka switches par mantiqi network | servers ke liye VLAN 30 |
+| **DMZ** | Internet ki taraf servers ka zone | public web server |
+| **Lateral movement** | Ek compromise host se doosron par jana | laptop se database |
+| **North-south traffic** | Idare me aur bahar | internet se web |
+| **East-west traffic** | Andaruni systems ke darmiyan | web se db |
+| **Microsegmentation** | Har workload ke rules | har app ki apni policy |
+| **Jump host** | Mazboot server jis se admins guzarte | admin-jump |
+| **Blast radius** | Ek compromise kahan tak pohanche | ek zone ya sab |
+| **Inter-zone policy** | Zones ke jore ke darmiyan rules | DMZ se servers: 5432 |
+| **Flow logs** | Ijazat aur inkar wali connections ka record | VPC flow logs |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Build zones with a router and compare flat and segmented reachability">
+
+<Tr>
+<En>
+`seg-lab.sh` builds four zones as network namespaces behind one **router** namespace: an internet host, a web server in the **DMZ**, a database in the **servers** zone and a staff PC in the **staff** zone. Each runs a small service so we can test reachability. With forwarding on and no rules, the router behaves like a flat network. Then we load an nftables **forward** policy on the router: default deny between zones, internet to the web server on 80, web server to the database on 5432, staff to the web server on 80. The `matrix` shows who can reach what, before and after.
+</En>
+<Ur>
+`seg-lab.sh` ek **router** namespace ke peeche chaar zones network namespaces ki tarah banata: ek internet host, **DMZ** me web server, **servers** zone me database aur **staff** zone me staff PC. Har ek chhoti service chalata taa ke hum pohanch test kar sakein. Forwarding chalu aur koi rule na hone par router flat network jaisa bartaav karta. Phir router par nftables **forward** policy load karte: zones ke darmiyan default deny, internet se web server par 80, web server se database par 5432, staff se web server par 80. `matrix` pehle aur baad dikhata ke kaun kis tak pohanch sakta.
+</Ur>
+</Tr>
+
+```bash
+# Lab: one router joins three zones (network namespaces on this machine)
+#   internet  10.60.1.0/24  "inet"   10.60.1.66
+#   DMZ       10.60.2.0/24  "web"    10.60.2.10  web server on port 80
+#   servers   10.60.3.0/24  "db"     10.60.3.20  database on 5432
+#   staff     10.60.4.0/24  "office" 10.60.4.50  staff PC with a file share stand-in on 445
+cat > seg-lab.sh <<'EOF'
+down() { for ns in rtr inet web db office; do ip netns pids $ns 2>/dev/null | xargs -r kill; ip netns del $ns 2>/dev/null; done; }
+if [ "$1" = down ]; then down; exit; fi
+down; sleep 0.5
+ip netns add rtr; ip -n rtr link set lo up; ip netns exec rtr sysctl -qw net.ipv4.ip_forward=1
+for z in 1 2 3 4; do ip -n rtr link add br$z type bridge; ip -n rtr addr add 10.60.$z.1/24 dev br$z; ip -n rtr link set br$z up; done
+host() {  # name ip zone
+  ip netns add $1; ip link add r-$1 netns rtr type veth peer name eth0 netns $1
+  ip -n rtr link set r-$1 master br$3 up
+  ip -n $1 addr add $2/24 dev eth0; ip -n $1 link set eth0 up; ip -n $1 link set lo up
+  ip -n $1 route add default via 10.60.$3.1; }
+host inet 10.60.1.66 1; host web 10.60.2.10 2; host db 10.60.3.20 3; host office 10.60.4.50 4
+mkdir -p www && echo ok > www/index.html
+ip netns exec web    python3 -m http.server 80   --directory "$PWD/www" >/dev/null 2>&1 &
+ip netns exec db     python3 -m http.server 5432 --directory "$PWD/www" >/dev/null 2>&1 &
+ip netns exec office python3 -m http.server 445  --directory "$PWD/www" >/dev/null 2>&1 &
+sleep 1
+EOF
+bash seg-lab.sh up
+
+can() { ip netns exec $1 curl -s --noproxy '*' -o /dev/null -m 0.5 -w '%{http_code}' http://$2/ | grep -q 200 && echo yes || echo "-"; }
+matrix() {
+  echo "  from     web:80      db:5432       office:445"
+  for src in inet web office; do
+    printf "  %-8s %-11s %-13s %s\n" $src "$(can $src 10.60.2.10:80)" "$(can $src 10.60.3.20:5432)" "$(can $src 10.60.4.50:445)"
+  done
+}
+echo "flat network (router forwards everything):"; matrix
+
+# Zone policy on the router: default deny between zones, allow only what the design needs
+cat > zones.nft <<'EOF'
+table inet zones {
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    ct state established,related accept
+    ip saddr 10.60.1.0/24 ip daddr 10.60.2.10 tcp dport 80 accept     # internet -> DMZ web only
+    ip saddr 10.60.2.10 ip daddr 10.60.3.20 tcp dport 5432 accept     # DMZ web -> database only
+    ip saddr 10.60.4.0/24 ip daddr 10.60.2.10 tcp dport 80 accept     # staff -> DMZ web
+    counter drop
+  }
+}
+EOF
+ip netns exec rtr nft -f zones.nft
+echo "segmented with a DMZ:"; matrix
+bash seg-lab.sh down
+```
+
+```text output
+flat network (router forwards everything):
+  from     web:80      db:5432       office:445
+  inet     yes         yes           yes
+  web      yes         yes           yes
+  office   yes         yes           yes
+segmented with a DMZ:
+  from     web:80      db:5432       office:445
+  inet     yes         -             -
+  web      yes         yes           -
+  office   yes         -             yes
+```
+
+<Happened>
+<Tr>
+<En>
+
+- In the **flat** design, every source reached every service. The internet host could talk straight to the database and to the staff PC's file share; that's how exposed internal services end up on breach reports.
+- With the **zone policy**, the internet could reach **only the web server**. The web server could reach the **database on 5432** and nothing in the staff zone. The staff PC could reach the website but **not the database** directly, so staff go through the application, which enforces its own access rules.
+- The `yes` where a host tests its own service (web to web, office to its own share) is local traffic that never crosses the router; segmentation controls traffic **between** zones, and host firewalls handle the rest.
+- `ct state established,related accept` lets replies return, so the policy only needs rules for who may **start** a connection. That's what makes the DMZ rule meaningful: the web server answers internet visitors, but the internet can't start a connection to anything behind it.
+- The final `counter drop` counts everything the policy blocks. Blocked attempts from the DMZ to the staff zone are exactly the kind of east-west event that should raise an alert: legitimate software never tries it.
+
+</En>
+<Ur>
+
+- **Flat** design me har source har service tak pohancha. Internet host seedha database aur staff PC ke file share se baat kar saka; isi tarah khuli andaruni services breach reports me pohanchti hain.
+- **Zone policy** ke saath internet **sirf web server** tak pohancha. Web server **5432 par database** tak pohancha aur staff zone me kisi tak nahi. Staff PC website tak pohancha lekin seedha **database tak nahi**, isliye staff application se guzarta, jo apne access rules nafiz karti hai.
+- Jahan host apni service test karta (web se web, office se apna share) wahan `yes` local traffic hai jo router paar hi nahi karti; segmentation zones ke **darmiyan** traffic qaboo karti, aur baqi host firewalls sambhalti hain.
+- `ct state established,related accept` replies ko wapas aane deta, isliye policy ko sirf is ke rules chahiyen ke kaun connection **shuru** kar sakta. Yahi DMZ rule ko ba-maani banata: web server internet visitors ko jawab deta, lekin internet us ke peeche kisi cheez se connection shuru nahi kar sakta.
+- Aakhri `counter drop` policy ki roki har cheez ginta hai. DMZ se staff zone ki roki koshishen bilkul aisa east-west waqia hain jis par alert uthna chahiye: jaiz software kabhi ye koshish nahi karta.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Measure the blast radius with a graph search">
+
+<Tr>
+<En>
+`blast_radius.py` models a bigger organisation as a graph: hosts in five zones, and an edge for every connection a host is allowed to start. In the **flat** version every host can reach every other one; the **segmented** version lists only the flows the design needs. A breadth-first search from a compromised host follows every allowed edge, assuming the attacker **pivots** through each host it reaches, and reports everything reachable.
+</En>
+<Ur>
+`blast_radius.py` bare idare ko graph ki tarah model karti: paanch zones me hosts, aur har us connection ka edge jo koi host shuru kar sakta. **Flat** version me har host har doosre tak pohanch sakta; **segmented** version sirf woh flows list karta jo design ko chahiyen. Compromise host se breadth-first search har ijazat wale edge ke peeche jati, ye maan kar ke hamla awar har pohanche hue host se **pivot** karta, aur pohanch me aane wali har cheez batati hai.
+</Ur>
+</Tr>
+
+```bash
+cat > blast_radius.py <<'EOF'
+from collections import deque
+
+ZONES = {"internet": ["attacker"], "dmz": ["web", "mail"], "servers": ["db", "files", "backup"],
+         "staff": ["laptop-1", "laptop-2"], "mgmt": ["admin-jump"]}
+HOSTS = [h for hs in ZONES.values() for h in hs]
+zone_of = {h: z for z, hs in ZONES.items() for h in hs}
+
+def flat():          # every host can reach every other host
+    return {(a, b) for a in HOSTS for b in HOSTS if a != b}
+
+def segmented():     # only the flows the design needs, plus same-zone traffic in staff only
+    allowed = {("attacker", "web"), ("attacker", "mail"),
+               ("web", "db"), ("mail", "files"),
+               ("laptop-1", "web"), ("laptop-2", "web"), ("laptop-1", "files"), ("laptop-2", "files"),
+               ("laptop-1", "laptop-2"), ("laptop-2", "laptop-1"),
+               ("admin-jump", "web"), ("admin-jump", "mail"), ("admin-jump", "db"),
+               ("admin-jump", "files"), ("admin-jump", "backup")}
+    return allowed
+
+def reachable(edges, start):
+    seen, queue = {start}, deque([start])
+    while queue:
+        node = queue.popleft()
+        for a, b in edges:
+            if a == node and b not in seen:     # attacker pivots through every host it reaches
+                seen.add(b); queue.append(b)
+    return seen - {start}
+
+for name, edges in (("flat", flat()), ("segmented", segmented())):
+    print(f"{name}: {len(edges)} allowed host-to-host paths")
+    for start in ("web", "laptop-1"):
+        r = reachable(edges, start)
+        print(f"  compromise {start:<9} -> reaches {len(r)} host(s): {sorted(r)}")
+print("backup reachable from the internet side?",
+      {name: "backup" in reachable(e, "attacker") for name, e in (("flat", flat()), ("segmented", segmented()))})
+EOF
+python3 blast_radius.py
+```
+
+```text output
+flat: 72 allowed host-to-host paths
+  compromise web       -> reaches 8 host(s): ['admin-jump', 'attacker', 'backup', 'db', 'files', 'laptop-1', 'laptop-2', 'mail']
+  compromise laptop-1  -> reaches 8 host(s): ['admin-jump', 'attacker', 'backup', 'db', 'files', 'laptop-2', 'mail', 'web']
+segmented: 15 allowed host-to-host paths
+  compromise web       -> reaches 1 host(s): ['db']
+  compromise laptop-1  -> reaches 4 host(s): ['db', 'files', 'laptop-2', 'web']
+backup reachable from the internet side? {'flat': True, 'segmented': False}
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The flat network had **72** allowed paths, and compromising either the web server or a laptop reached **all 8** other hosts, including the backup server, the admin jump host and even the attacker's own machine (a ready channel for exfiltration).
+- The segmented design had **15** paths. A compromised **web server** reached only the **database**, the one thing it legitimately needs. That's why the database itself still needs strong authentication and least privilege: segmentation limits **who** can talk to it, not what they can do once they do.
+- A compromised **laptop** reached four hosts: the other laptop (same zone), the web server, and through them the file server and the database. Staff zones are usually the largest blast radius, so client isolation between laptops and stricter app access help further.
+- The **backup** server was reachable from the internet side in the flat network but **not** in the segmented one. Keeping backups out of reach of everything except the management zone is one of the most effective anti-ransomware measures.
+- Graph analysis like this, run on real firewall rules or cloud security groups, finds unexpected paths before attackers do (attack path analysis tools do exactly this at scale).
+
+</En>
+<Ur>
+
+- Flat network me **72** ijazat wale raaste the, aur web server ya laptop me se koi bhi compromise karne par **tamam 8** doosre hosts tak pohanch thi, backup server, admin jump host aur hamla awar ki apni machine samait (data nikalne ka tayyar raasta).
+- Segmented design me **15** raaste the. Compromise **web server** sirf **database** tak pohancha, wahi ek cheez jo use jaiz tor par chahiye. Isi liye database ko khud mazboot authentication aur least privilege chahiye: segmentation mehdood karti ke **kaun** us se baat kar sakta, ye nahi ke baat karne ke baad woh kya kar sakte.
+- Compromise **laptop** chaar hosts tak pohancha: doosra laptop (wahi zone), web server, aur un ke zariye file server aur database. Staff zones aam tor par sab se bara blast radius hote, isliye laptops ke darmiyan client isolation aur sakht app access mazeed madad karte.
+- **Backup** server flat network me internet ki taraf se pohanch me tha lekin segmented me **nahi**. Backups ko management zone ke siwa har cheez ki pohanch se bahar rakhna ransomware ke khilaf sab se moassar iqdamat me se ek hai.
+- Asal firewall rules ya cloud security groups par chalaya gaya aisa graph analysis hamla awaron se pehle ghair mutawaqqa raaste dhoondta (attack path analysis tools bare paimane par yahi karte hain).
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="A DMZ that can reach everything inside">
+
+```text
+DMZ -> internal: allow any
+"The web server needs the database, and maybe other things later."
+-> a web shell on the public server can scan and attack the whole internal network
+```
+
+</Bad>
+<Good title="Exact flows only, everything else denied and logged">
+
+```text
+DMZ web 10.60.2.10 -> db 10.60.3.20 tcp/5432   allow
+DMZ -> anything else                            deny + log + alert
+DMZ -> internet (outbound)                      deny except the update mirror
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="VLANs without filtering between them">
+
+```text
+VLAN 10 staff, VLAN 20 servers, VLAN 30 cameras
+core switch routes freely between all VLANs ("we're segmented now")
+```
+
+</Bad>
+<Good title="Routing between zones goes through a policy">
+
+```text
+inter-VLAN routing on a firewall (or switch ACLs) with default deny;
+cameras: no route to servers or staff, only to the recording server
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Shared admin credentials across zones**: if one domain admin password works everywhere, segmentation is bypassed by logging in.
+- **Management interfaces in user zones**: switch, firewall and hypervisor consoles belong in the management zone.
+- **"Temporary" any-any rules** for a migration that never get removed; review rules against flow logs.
+- **Forgetting outbound rules**: a DMZ server that can reach any internet address makes command and control easy.
+- **Segmenting the network but not the cloud**: VPCs with one security group allowing everything are just a flat network elsewhere.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Zones me mushtarka admin credentials**: agar ek domain admin password har jagah chalta ho, to login kar ke segmentation bypass ho jati.
+- **User zones me management interfaces**: switch, firewall aur hypervisor consoles management zone me hone chahiyen.
+- **Migration ke "aarzi" any-any rules** jo kabhi nahi hatte; rules ko flow logs se milayen.
+- **Bahar jane ke rules bhool jana**: aisa DMZ server jo kisi bhi internet address tak pohanche command and control aasan banata.
+- **Network segment karna lekin cloud nahi**: sab kuch allow karne wale ek security group wale VPCs kahin aur ka flat network hi hain.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="A zone policy evaluator">
+
+<Tr>
+<En>
+Define zones by CIDR (DMZ, servers, staff, and everything else as internet) and a policy of allowed destination ports for each pair of zones. Write `decide(src, dst, port)` that finds both zones and returns ALLOW or DENY, noting same-zone traffic separately. Test seven flows, including a DMZ server trying to reach a staff PC and a database trying to reach the internet.
+</En>
+<Ur>
+CIDR se zones define karein (DMZ, servers, staff, aur baqi sab internet) aur har zones ke jore ke liye ijazat wale destination ports ki policy. `decide(src, dst, port)` likhein jo dono zones dhoonde aur ALLOW ya DENY lautaye, aur same-zone traffic alag batayen. Saat flows test karein, jin me DMZ server ki staff PC tak pohanchne ki koshish aur database ki internet tak pohanchne ki koshish shamil ho.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from ipaddress import ip_address, ip_network
+
+ZONES = {"internet": ip_network("0.0.0.0/0"), "dmz": ip_network("10.60.2.0/24"),
+         "servers": ip_network("10.60.3.0/24"), "staff": ip_network("10.60.4.0/24")}
+POLICY = {  # (from zone, to zone): allowed destination ports
+    ("internet", "dmz"): {80, 443},
+    ("dmz", "servers"): {5432},
+    ("staff", "dmz"): {80, 443},
+    ("staff", "servers"): {445},
+}
+
+def zone(ip):
+    ip = ip_address(ip)
+    for name in ("dmz", "servers", "staff"):          # most specific first
+        if ip in ZONES[name]:
+            return name
+    return "internet"
+
+def decide(src, dst, port):
+    a, b = zone(src), zone(dst)
+    if a == b:
+        return a, b, "same zone (handled by host firewalls)"
+    ok = port in POLICY.get((a, b), set())
+    return a, b, "ALLOW" if ok else "DENY"
+
+flows = [("203.0.113.9", "10.60.2.10", 443), ("203.0.113.9", "10.60.3.20", 5432),
+         ("10.60.2.10", "10.60.3.20", 5432), ("10.60.2.10", "10.60.4.50", 445),
+         ("10.60.4.50", "10.60.3.30", 445), ("10.60.4.50", "10.60.3.20", 5432),
+         ("10.60.3.20", "198.51.100.7", 443)]
+for src, dst, port in flows:
+    a, b, verdict = decide(src, dst, port)
+    print(f"{src:<13} -> {dst:<13}:{port:<5} {a:>8} -> {b:<8} {verdict}")
+
+# 203.0.113.9   -> 10.60.2.10   :443   internet -> dmz      ALLOW
+# 203.0.113.9   -> 10.60.3.20   :5432  internet -> servers  DENY
+# 10.60.2.10    -> 10.60.3.20   :5432       dmz -> servers  ALLOW
+# 10.60.2.10    -> 10.60.4.50   :445        dmz -> staff    DENY
+# 10.60.4.50    -> 10.60.3.30   :445      staff -> servers  ALLOW
+# 10.60.4.50    -> 10.60.3.20   :5432     staff -> servers  DENY
+# 10.60.3.20    -> 198.51.100.7 :443    servers -> internet DENY
+```
+
+The database trying to reach the internet was denied: outbound filtering from the server zone is what stops stolen data leaving and malware calling home.
+
+</En>
+<Ur>
+
+```text
+from ipaddress import ip_address, ip_network
+
+ZONES = {"internet": ip_network("0.0.0.0/0"), "dmz": ip_network("10.60.2.0/24"),
+         "servers": ip_network("10.60.3.0/24"), "staff": ip_network("10.60.4.0/24")}
+POLICY = {  # (from zone, to zone): allowed destination ports
+    ("internet", "dmz"): {80, 443},
+    ("dmz", "servers"): {5432},
+    ("staff", "dmz"): {80, 443},
+    ("staff", "servers"): {445},
+}
+
+def zone(ip):
+    ip = ip_address(ip)
+    for name in ("dmz", "servers", "staff"):          # most specific first
+        if ip in ZONES[name]:
+            return name
+    return "internet"
+
+def decide(src, dst, port):
+    a, b = zone(src), zone(dst)
+    if a == b:
+        return a, b, "same zone (handled by host firewalls)"
+    ok = port in POLICY.get((a, b), set())
+    return a, b, "ALLOW" if ok else "DENY"
+
+flows = [("203.0.113.9", "10.60.2.10", 443), ("203.0.113.9", "10.60.3.20", 5432),
+         ("10.60.2.10", "10.60.3.20", 5432), ("10.60.2.10", "10.60.4.50", 445),
+         ("10.60.4.50", "10.60.3.30", 445), ("10.60.4.50", "10.60.3.20", 5432),
+         ("10.60.3.20", "198.51.100.7", 443)]
+for src, dst, port in flows:
+    a, b, verdict = decide(src, dst, port)
+    print(f"{src:<13} -> {dst:<13}:{port:<5} {a:>8} -> {b:<8} {verdict}")
+
+# 203.0.113.9   -> 10.60.2.10   :443   internet -> dmz      ALLOW
+# 203.0.113.9   -> 10.60.3.20   :5432  internet -> servers  DENY
+# 10.60.2.10    -> 10.60.3.20   :5432       dmz -> servers  ALLOW
+# 10.60.2.10    -> 10.60.4.50   :445        dmz -> staff    DENY
+# 10.60.4.50    -> 10.60.3.30   :445      staff -> servers  ALLOW
+# 10.60.4.50    -> 10.60.3.20   :5432     staff -> servers  DENY
+# 10.60.3.20    -> 198.51.100.7 :443    servers -> internet DENY
+```
+
+Database ki internet tak pohanchne ki koshish radd hui: server zone se bahar ki filtering hi chori data ko nikalne aur malware ko ghar call karne se rokti hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Find unused firewall rules from flow logs">
+
+<Tr>
+<En>
+Given six inter-zone rules and 30 days of flow log hit counts, mark rules with no hits for removal, rules with very few hits for review (someone should explain them), and keep the rest. Report how many paths can be closed.
+</En>
+<Ur>
+Chhe inter-zone rules aur 30 din ke flow log hit counts diye gaye hain. Bina hits wale rules ko hatane ke liye, bohat kam hits wale rules ko review ke liye (kisi ko unki wajah batani chahiye) nishan zad karein, aur baqi rakhein. Batayen ke kitne raaste band ho sakte hain.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Which open firewall rules does nobody use? Compare the rule set with 30 days of flow logs.
+rules = {
+    "R1 internet->web:443":      ("internet", "web", 443),
+    "R2 web->db:5432":           ("web", "db", 5432),
+    "R3 staff->files:445":       ("staff", "files", 445),
+    "R4 vendor-vpn->db:5432":    ("vendor-vpn", "db", 5432),     # added for a 2024 migration
+    "R5 internet->web:8080":     ("internet", "web", 8080),      # "temporary" test port
+    "R6 staff->db:5432":         ("staff", "db", 5432),
+}
+flow_log_hits = {"R1 internet->web:443": 4_812_330, "R2 web->db:5432": 9_120_455,
+                 "R3 staff->files:445": 61_204, "R6 staff->db:5432": 3}
+
+print(f"{'rule':<26}{'hits (30 days)':>15}  action")
+for name, (src, dst, port) in rules.items():
+    hits = flow_log_hits.get(name, 0)
+    if hits == 0:
+        action = "REMOVE (unused)"
+    elif hits < 10:
+        action = "REVIEW (rarely used: who and why?)"
+    else:
+        action = "keep"
+    print(f"{name:<26}{hits:>15,}  {action}")
+removable = [n for n in rules if flow_log_hits.get(n, 0) == 0]
+print(f"paths that can be closed: {len(removable)} of {len(rules)}")
+
+# rule                       hits (30 days)  action
+# R1 internet->web:443            4,812,330  keep
+# R2 web->db:5432                 9,120,455  keep
+# R3 staff->files:445                61,204  keep
+# R4 vendor-vpn->db:5432                  0  REMOVE (unused)
+# R5 internet->web:8080                   0  REMOVE (unused)
+# R6 staff->db:5432                       3  REVIEW (rarely used: who and why?)
+# paths that can be closed: 2 of 6
+```
+
+Three hits on staff to database is worth a conversation: it may be a developer bypassing the application, or the start of an attacker's reconnaissance.
+
+</En>
+<Ur>
+
+```text
+# Which open firewall rules does nobody use? Compare the rule set with 30 days of flow logs.
+rules = {
+    "R1 internet->web:443":      ("internet", "web", 443),
+    "R2 web->db:5432":           ("web", "db", 5432),
+    "R3 staff->files:445":       ("staff", "files", 445),
+    "R4 vendor-vpn->db:5432":    ("vendor-vpn", "db", 5432),     # added for a 2024 migration
+    "R5 internet->web:8080":     ("internet", "web", 8080),      # "temporary" test port
+    "R6 staff->db:5432":         ("staff", "db", 5432),
+}
+flow_log_hits = {"R1 internet->web:443": 4_812_330, "R2 web->db:5432": 9_120_455,
+                 "R3 staff->files:445": 61_204, "R6 staff->db:5432": 3}
+
+print(f"{'rule':<26}{'hits (30 days)':>15}  action")
+for name, (src, dst, port) in rules.items():
+    hits = flow_log_hits.get(name, 0)
+    if hits == 0:
+        action = "REMOVE (unused)"
+    elif hits < 10:
+        action = "REVIEW (rarely used: who and why?)"
+    else:
+        action = "keep"
+    print(f"{name:<26}{hits:>15,}  {action}")
+removable = [n for n in rules if flow_log_hits.get(n, 0) == 0]
+print(f"paths that can be closed: {len(removable)} of {len(rules)}")
+
+# rule                       hits (30 days)  action
+# R1 internet->web:443            4,812,330  keep
+# R2 web->db:5432                 9,120,455  keep
+# R3 staff->files:445                61,204  keep
+# R4 vendor-vpn->db:5432                  0  REMOVE (unused)
+# R5 internet->web:8080                   0  REMOVE (unused)
+# R6 staff->db:5432                       3  REVIEW (rarely used: who and why?)
+# paths that can be closed: 2 of 6
+```
+
+Staff se database par teen hits par baat karni chahiye: ye application ko bypass karta developer ho sakta, ya hamla awar ki reconnaissance ki shuruaat.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What is the main purpose of a DMZ?">
+<Option>To speed up the website</Option>
+<Option correct>To hold internet-facing servers apart from the internal network</Option>
+<Option>To store backups</Option>
+<Explanation>A compromised public server shouldn't reach internal systems freely.</Explanation>
+</Question>
+<Question q="Which traffic is east-west?">
+<Option>A customer visiting the website</Option>
+<Option correct>A web server connecting to an internal database</Option>
+<Option>Staff browsing the internet</Option>
+<Explanation>East-west traffic moves between internal systems.</Explanation>
+</Question>
+<Question q="Why isn't creating VLANs alone enough?">
+<Option>VLANs are slow</Option>
+<Option correct>Without filtering between them, routing still connects everything</Option>
+<Option>VLANs only work on Wi-Fi</Option>
+<Explanation>Segmentation needs a policy at the boundaries.</Explanation>
+</Question>
+<Question q="What does segmentation mainly limit after a breach?">
+<Option>The attacker's typing speed</Option>
+<Option correct>Lateral movement and the blast radius</Option>
+<Option>The number of users</Option>
+<Explanation>The attacker stays contained to what the policy allows.</Explanation>
+</Question>
+<Question q="A DMZ web server needs the database. What rule fits least privilege?">
+<Option>DMZ to internal: allow any</Option>
+<Option correct>Web server IP to database IP on the database port only</Option>
+<Option>Internet to database on the database port</Option>
+<Explanation>Allow the exact flow and deny everything else.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Flat networks let one compromise reach everything; segmentation divides them into zones with policies between.
+- A DMZ holds public servers; it reaches inside only for exact, necessary flows.
+- Default deny between zones, allow specific source, destination and port, and log what's dropped.
+- Watch east-west traffic; blocked attempts at boundaries are strong detection signals.
+- Keep backups and management in their own zones, and review rules against real traffic.
+
+</En>
+<Ur>
+
+- Flat networks ek compromise ko har jagah pohanchne dete; segmentation inhe darmiyan policies wale zones me baantti.
+- DMZ public servers rakhta; ye andar sirf khaas, zaroori flows ke liye pohanchta.
+- Zones ke darmiyan default deny, khaas source, destination aur port allow karein, aur roki cheez log karein.
+- East-west traffic dekhein; hadd par roki koshishen mazboot detection ishare hain.
+- Backups aur management apne zones me rakhein, aur rules ko asal traffic se milayen.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about segmentation">
+
+**DMZ designs.** A single firewall with three interfaces (internet, DMZ, internal) is common; a dual-firewall DMZ places the DMZ between two firewalls, often from different vendors, for extra depth.
+
+**Microsegmentation tools.** Host-based firewalls managed centrally, Kubernetes NetworkPolicies and cloud security groups referencing other groups let rules follow workloads instead of IP ranges.
+
+**Identity-based segmentation.** Zero trust access proxies decide per user and device, so a laptop doesn't need network access to an app at all, only to the proxy.
+
+**OT and ICS.** Industrial networks use the Purdue model's layers and strict conduits between them, because a compromise there can affect physical processes.
+
+**Validating segmentation.** PCI DSS requires testing segmentation controls; scanning from each zone and attack path analysis prove the policy matches the design.
+
+</DeepDive>
+
+<DeepDive title="Real world: the HVAC contractor's path to the payment terminals">
+
+A retailer's network let a heating and ventilation contractor's monitoring system reach the same internal network as the point-of-sale terminals. Attackers phished the contractor, used its credentials to get onto the vendor portal, then moved laterally to install memory-scraping malware on the payment terminals.
+
+Tens of millions of card numbers were stolen. Segmentation that kept the building systems and vendor access in their own zone, with no route to payment systems, would have stopped the path at the first hop.
+
+The lessons that followed across the industry:
+
+1. Vendor and building systems in isolated zones with access only to what they manage.
+2. Payment systems in their own segment, tested regularly.
+3. Alerts on any connection attempt between zones that should never talk.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Design from flows**: list which systems must talk, on which ports, and deny the rest.
+- **Protect the crown jewels first**: databases, backups, identity systems and management networks.
+- **Control outbound too**: servers rarely need the open internet.
+- **Separate admin paths**: jump hosts with MFA in a management zone, no direct admin from staff zones.
+- **Test and monitor**: scan across boundaries, run attack path analysis, alert on denied east-west attempts.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is a DMZ and why is it used?">
+A network zone between the internet and the internal network that hosts public-facing services such as web and mail servers. The internet can reach those services on specific ports, and the DMZ can reach internal systems only for specific, necessary connections, so a compromised public server doesn't give access to the internal network.
+</QA>
+
+<QA q="What is the difference between north-south and east-west traffic?">
+North-south traffic enters or leaves the organisation's network, for example users reaching a website. East-west traffic moves between internal systems, for example an application server querying a database. Lateral movement happens east-west, so segmentation focuses on controlling it.
+</QA>
+
+<QA q="How does segmentation help against ransomware?">
+It limits which systems an infected host can reach, so the malware can't spread to every server, and it keeps backups and management systems out of reach, so recovery is possible.
+</QA>
+
+<QA q="What is microsegmentation?">
+Applying fine-grained security policies at the level of individual workloads or applications rather than whole subnets, often using host-based firewalls, Kubernetes network policies or cloud security groups, so each workload can talk only to what it needs.
+</QA>
+
+<QA q="How would you verify that segmentation works?">
+Scan from each zone to the others and compare results with the intended policy, review firewall rules against flow logs, run attack path analysis, and test that denied connections are logged and alerted.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Network segmentation">Dividing a network into controlled zones.</Term>
+  <Term name="Flat network">Network where all hosts can reach each other.</Term>
+  <Term name="Zone">Group of systems sharing a trust level.</Term>
+  <Term name="VLAN">Logical network on shared switching hardware.</Term>
+  <Term name="DMZ">Zone for internet-facing services.</Term>
+  <Term name="Lateral movement">Pivoting between internal hosts.</Term>
+  <Term name="North-south traffic">Traffic crossing the organisation's edge.</Term>
+  <Term name="East-west traffic">Traffic between internal systems.</Term>
+  <Term name="Microsegmentation">Workload-level network policies.</Term>
+  <Term name="Jump host">Controlled gateway for administration.</Term>
+  <Term name="Blast radius">Scope of damage from one compromise.</Term>
+  <Term name="Inter-zone policy">Rules governing traffic between zones.</Term>
+  <Term name="Flow logs">Records of network connections.</Term>
+  <Term name="Attack path analysis">Finding routes an attacker could take.</Term>
+  <Term name="Default deny">Block unless explicitly allowed.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add a management zone with a jump host to the lab and allow SSH only from it.
+2. Add outbound rules so the DMZ web server can reach only one update mirror.
+3. Extend the blast radius script to read rules from a CSV file.
+4. Draw the zones of your home network: what should guests and IoT devices reach?
+5. Write Kubernetes NetworkPolicies so a frontend pod can reach only the API pod.
+
+</DeepDive>
+
+Next: **Identity Lifecycle**: creating, changing and removing access as people join, move and leave.
