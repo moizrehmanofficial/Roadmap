@@ -1,0 +1,861 @@
+---
+title: "Firewalls, IDS and IPS"
+summary: "Firewalls decide which traffic may pass, intrusion detection systems watch the traffic that does pass for signs of attack, and intrusion prevention systems block it in line. Learn from zero stateless and stateful filtering, default-deny rule sets, first-match rule order, host versus network firewalls and WAFs, signature versus anomaly detection, and the trade-off between false positives and missed attacks. Then build them: an nftables firewall in a network namespace lab that leaves the website public, limits SSH to one admin host, hides the database and counts what it drops, and Suricata reading a captured pcap with four custom rules that flag path traversal, SQL injection, a scanner user agent and a probe for .env files. Includes a rule-order bug that lets an infected PC reach the database and tuning a noisy rule to remove false positives. Verified with nftables, tcpdump, Suricata 7.0 and Python 3.13."
+level: intermediate
+minutes: 40
+prerequisites: ["Common Network Attacks (MITM, Spoofing, DoS)", "Ports, TCP and UDP"]
+tags: ["security", "networking", "firewall", "IDS", "IPS", "Suricata"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+A **firewall** enforces rules about which traffic may pass, usually by looking at addresses, ports, protocols and connection state. A good firewall starts from **default deny**: everything is blocked unless a rule allows it, and rules are checked in order, with the **first match** deciding. **Stateless** filters judge each packet on its own; **stateful** firewalls track connections, so replies to traffic you started are allowed automatically (`ct state established`) without opening ports for the world. Firewalls run on each machine (**host firewall**, such as nftables, Windows Firewall or a cloud security group) or between networks (**network firewall**); a **WAF** works at the HTTP layer. A firewall can only judge what it's told to look at, so allowed traffic, such as requests to the website on port 443, still needs watching. That's the job of an **IDS** (intrusion detection system): it inspects traffic or logs and raises **alerts**, using **signatures** (known patterns, like `../` in a URL or a scanner's user agent) or **anomaly detection** (deviations from a learned baseline). An **IPS** (intrusion prevention system) sits **in line** and can **drop** matching traffic, not just report it. Detection always balances **false positives** (alerts on harmless activity, which tire analysts) against **false negatives** (missed attacks), and rules must be tuned for your traffic. Suricata and Snort are common open-source IDS/IPS engines.
+</En>
+<Ur>
+**Firewall** qawaid nafiz karti ke kaun si traffic guzar sakti, aam tor par addresses, ports, protocols aur connection ki halat dekh kar. Achi firewall **default deny** se shuru hoti: sab kuch band hai jab tak koi rule ijazat na de, aur rules tarteeb se check hote, **pehla match** faisla karta. **Stateless** filters har packet ko akela parakhte; **stateful** firewalls connections ka hisaab rakhti, isliye aap ki shuru ki gayi traffic ke replies khud ba khud ijazat paate (`ct state established`) duniya ke liye ports khole baghair. Firewalls har machine par chalti (**host firewall**, jaise nftables, Windows Firewall ya cloud security group) ya networks ke darmiyan (**network firewall**); **WAF** HTTP layer par kaam karta. Firewall sirf woh parakh sakti jo use dekhne ko kaha gaya, isliye ijazat wali traffic, jaise port 443 par website ki requests, par bhi nazar chahiye. Ye **IDS** (intrusion detection system) ka kaam hai: ye traffic ya logs jaanchta aur **alerts** uthata, **signatures** (maloom patterns, jaise URL me `../` ya scanner ka user agent) ya **anomaly detection** (seekhi hui baseline se hatna) istemal kar ke. **IPS** (intrusion prevention system) **line me** baithta aur milti julti traffic **gira** sakta, sirf report nahi karta. Detection hamesha **false positives** (be-zarar sargarmi par alerts, jo analysts ko thaka dete) aur **false negatives** (chhoote hamle) ke darmiyan tawazun rakhti, aur rules aap ki traffic ke liye tune karne hote. Suricata aur Snort aam open-source IDS/IPS engines hain.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Tool | Where it sits | What it does | Example |
+| --- | --- | --- | --- |
+| **Stateless filter** | router, switch ACL | allow/deny each packet by header | ACL on a router |
+| **Stateful firewall** | host or network edge | tracks connections, default deny | nftables, security groups |
+| **Next-gen firewall** | network edge | adds app awareness, user identity, IPS | Palo Alto, FortiGate |
+| **WAF** | in front of a web app | inspects HTTP requests | ModSecurity, cloud WAF |
+| **IDS** | copy of traffic (span/tap) or logs | detects and alerts | Suricata in IDS mode |
+| **IPS** | in line | detects and blocks | Suricata with NFQUEUE |
+| **HIDS** | on a host | watches files, logs, processes | Wazuh, OSSEC |
+
+| Detection type | Strength | Weakness |
+| --- | --- | --- |
+| **Signature** | precise, explainable | misses new attacks and variants |
+| **Anomaly** | can catch the unknown | more false positives, needs a baseline |
+
+</En>
+<Ur>
+
+| Tool | Kahan baithta | Kya karta | Misaal |
+| --- | --- | --- | --- |
+| **Stateless filter** | router, switch ACL | har packet header se allow/deny | router par ACL |
+| **Stateful firewall** | host ya network edge | connections ka hisaab, default deny | nftables, security groups |
+| **Next-gen firewall** | network edge | app ki pehchan, user identity, IPS | Palo Alto, FortiGate |
+| **WAF** | web app ke aage | HTTP requests jaanchta | ModSecurity, cloud WAF |
+| **IDS** | traffic ki copy (span/tap) ya logs | pakarta aur alert | IDS mode me Suricata |
+| **IPS** | line me | pakarta aur rokta | NFQUEUE ke saath Suricata |
+| **HIDS** | host par | files, logs, processes dekhta | Wazuh, OSSEC |
+
+| Detection qism | Khoobi | Kamzori |
+| --- | --- | --- |
+| **Signature** | durust, samjhane layak | naye hamle aur shaklen chhoot jati |
+| **Anomaly** | na-maloom pakar sakti | zyada false positives, baseline chahiye |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Default-deny firewalls shrink the attack surface to the few ports you mean to expose.
+- Attacks arrive over allowed ports too; IDS/IPS give visibility and a chance to block them.
+- Logs and alerts from these tools are the raw material of every security operations centre.
+
+</En>
+<Ur>
+
+- Default-deny firewalls attack surface ko un chand ports tak chhota karti jo aap kholna chahte hain.
+- Hamle ijazat wale ports par bhi aate; IDS/IPS nazar aur unhe rokne ka mauqa dete hain.
+- In tools ke logs aur alerts har security operations centre ka kachcha maal hain.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Need | Choose |
+| --- | --- |
+| Limit which ports a server exposes | host firewall with default deny |
+| Separate network zones | network firewall between them |
+| Protect a web app from injection | WAF plus secure code |
+| See attacks without risking outages | IDS on a copy of traffic |
+| Block known-bad traffic automatically | IPS with well-tested rules |
+| Watch what happens on servers | HIDS / EDR |
+
+</En>
+<Ur>
+
+| Zaroorat | Chunein |
+| --- | --- |
+| Server ke khule ports mehdood karna | default deny wali host firewall |
+| Network zones alag karna | un ke darmiyan network firewall |
+| Web app ko injection se bachana | WAF aur mehfooz code |
+| Bandish ke khatre ke baghair hamle dekhna | traffic ki copy par IDS |
+| Maloom buri traffic khud rokna | achi tarah test rules wala IPS |
+| Servers par hone wali cheezen dekhna | HIDS / EDR |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+table inet filter {
+  chain input {
+    type filter hook input priority 0; policy drop;     # default deny
+    ct state established,related accept               # replies to our own connections
+    tcp dport 443 accept                               # public service
+    ip saddr 10.0.5.0/24 tcp dport 22 accept           # admin subnet only
+  }
+}
+
+alert http any any -> $HOME_NET any (msg:"Path traversal"; http.uri; content:"../"; sid:1000001;)
+```
+
+</En>
+<Ur>
+
+```text
+table inet filter {
+  chain input {
+    type filter hook input priority 0; policy drop;     # default deny
+    ct state established,related accept               # replies to our own connections
+    tcp dport 443 accept                               # public service
+    ip saddr 10.0.5.0/24 tcp dport 22 accept           # admin subnet only
+  }
+}
+
+alert http any any -> $HOME_NET any (msg:"Path traversal"; http.uri; content:"../"; sid:1000001;)
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **an office building**.
+
+- The **firewall** is the security gate with a guest list: visitors may enter the lobby (port 443), only staff with a badge from IT may enter the server room (SSH from the admin subnet), and anyone not on the list is turned away (default deny). The gate remembers who went out, so they can come back in (stateful).
+- The **IDS** is the CCTV room: cameras watch everyone the gate let in, and a guard radios an alert when someone tries every door handle on a corridor or carries a crowbar (signatures), or when a visitor wanders into areas visitors never go (anomaly).
+- The **IPS** is a guard standing in the corridor who can stop that person on the spot. More powerful, but if the guard misreads a harmless situation, a real employee gets blocked (a false positive with consequences).
+
+</En>
+<Ur>
+
+**Daftar ki imarat** socheyn.
+
+- **Firewall** mehmanon ki list wala security gate hai: mehman lobby (port 443) me ja sakte, sirf IT ka badge rakhne wala staff server room (admin subnet se SSH) me ja sakta, aur list se bahar har koi wapas (default deny). Gate yaad rakhta kaun bahar gaya, taa ke woh wapas aa sake (stateful).
+- **IDS** CCTV room hai: cameras har us shakhs ko dekhte jise gate ne andar aane diya, aur guard radio par alert deta jab koi corridor ka har darwaza aazmaye ya sabbal le kar chale (signatures), ya mehman aisi jaghon me phire jahan mehman kabhi nahi jate (anomaly).
+- **IPS** corridor me khara guard hai jo us shakhs ko wahin rok sakta. Zyada taqatwar, lekin agar guard be-zarar halat ko ghalat samjhe to asal mulazim ruk jata (nataij wala false positive).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Default deny** | Block unless explicitly allowed | `policy drop` |
+| **Rule order** | First matching rule decides | specific before broad |
+| **Stateful** | Tracks connections | `ct state established` |
+| **Security group** | Cloud host firewall | allow 443 from anywhere |
+| **Egress filtering** | Controlling outbound traffic | servers can't reach the internet |
+| **IDS / IPS** | Detect / prevent intrusions | Suricata, Snort |
+| **Signature** | Pattern of known bad traffic | `content:"../"` |
+| **sid** | Rule ID in Suricata/Snort | `sid:1000001` |
+| **False positive** | Alert on harmless activity | a blog post about unions |
+| **False negative** | Missed attack | URL-encoded traversal |
+| **pcap** | Packet capture file | `traffic.pcap` |
+| **eve.json** | Suricata's JSON event log | alerts, HTTP metadata |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Default deny** | Wazeh ijazat na ho to band | `policy drop` |
+| **Rule order** | Pehla milta rule faisla kare | makhsoos pehle, wasee baad me |
+| **Stateful** | Connections ka hisaab | `ct state established` |
+| **Security group** | Cloud host firewall | har jagah se 443 allow |
+| **Egress filtering** | Bahar jane wali traffic qaboo | servers internet tak nahi pohanchte |
+| **IDS / IPS** | Intrusions pakarna / rokna | Suricata, Snort |
+| **Signature** | Maloom buri traffic ka pattern | `content:"../"` |
+| **sid** | Suricata/Snort me rule ID | `sid:1000001` |
+| **False positive** | Be-zarar sargarmi par alert | unions ke bare me blog post |
+| **False negative** | Chhoota hamla | URL-encoded traversal |
+| **pcap** | Packet capture file | `traffic.pcap` |
+| **eve.json** | Suricata ka JSON event log | alerts, HTTP metadata |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="A default-deny host firewall with nftables">
+
+<Tr>
+<En>
+We build a small lab with network namespaces: a server and two clients (an admin host and an outsider) on one virtual switch. The server runs three services: a website on 80, an SSH stand-in on 22 and a database stand-in on 5432 (all simple web servers, so curl can test them). A `matrix` function tries every port from both clients. We run it without a firewall, then load an nftables rule set with **default deny**, check it first with `nft -c`, and run the matrix again.
+</En>
+<Ur>
+Hum network namespaces se chhota lab banate: ek virtual switch par ek server aur do clients (admin host aur outsider). Server teen services chalata: 80 par website, 22 par SSH ka qaim maqam aur 5432 par database ka qaim maqam (sab saade web servers, taa ke curl inhe test kar sake). `matrix` function dono clients se har port aazmata. Hum ise firewall ke baghair chalate, phir **default deny** wala nftables rule set load karte, pehle `nft -c` se check karte, aur matrix dobara chalate hain.
+</Ur>
+</Tr>
+
+```bash
+# Lab: a server and two clients on one virtual switch (network namespaces)
+ip link add fw-br type bridge && ip link set fw-br up
+for ns in srv admin outsider; do
+  ip netns add $ns
+  ip link add v-$ns type veth peer name eth0 netns $ns
+  ip link set v-$ns master fw-br up
+  ip -n $ns link set eth0 up && ip -n $ns link set lo up
+done
+ip -n srv addr add 10.20.0.1/24 dev eth0
+ip -n admin addr add 10.20.0.10/24 dev eth0
+ip -n outsider addr add 10.20.0.99/24 dev eth0
+
+# Three services on the server: web (80), SSH stand-in (22), database stand-in (5432)
+mkdir -p www && echo hello > www/index.html
+for p in 80 22 5432; do ip netns exec srv python3 -m http.server $p --directory www >/dev/null 2>&1 & done
+sleep 1
+
+matrix() {
+  echo "  from      80    22    5432"
+  for ns in admin outsider; do
+    row=""
+    for p in 80 22 5432; do
+      code=$(ip netns exec $ns curl -s -o /dev/null -m 0.5 -w '%{http_code}' http://10.20.0.1:$p/)
+      [ "$code" = 200 ] && row="${row}open  " || row="${row}----  "
+    done
+    printf "  %-10s%s\n" $ns "$row" | sed 's/ *$//'
+  done
+}
+echo "no firewall:"; matrix
+
+# A default-deny inbound firewall on the server
+cat > rules.nft <<'EOF'
+table inet filter {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+    tcp dport 80 accept                                   # public website
+    ip saddr 10.20.0.10 tcp dport 22 accept               # SSH only from the admin host
+    counter log prefix "fw-drop " drop                    # everything else: count, log, drop
+  }
+}
+EOF
+ip netns exec srv nft -c -f rules.nft && ip netns exec srv nft -f rules.nft && echo "ruleset loaded"
+echo "with firewall:"; matrix
+N=$(ip netns exec srv nft list chain inet filter input | grep -o 'packets [0-9]*' | tail -1 | cut -d' ' -f2)
+echo "final drop rule counted blocked packets: $([ "$N" -ge 3 ] && echo yes)"
+
+kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; for ns in srv admin outsider; do ip netns del $ns; done; ip link del fw-br
+```
+
+```text output
+no firewall:
+  from      80    22    5432
+  admin     open  open  open
+  outsider  open  open  open
+ruleset loaded
+with firewall:
+  from      80    22    5432
+  admin     open  open  ----
+  outsider  open  ----  ----
+final drop rule counted blocked packets: yes
+```
+
+<Happened>
+<Tr>
+<En>
+
+- Without a firewall, **every service** was reachable from **both** clients, including the database. That's the default on most systems: if a program listens on all interfaces, anyone who can route to it can connect.
+- With the rule set, the website stayed **open to everyone**, SSH was open **only to the admin host**, and the database was **closed to both**. We didn't need a rule for the database at all: `policy drop` blocks everything not explicitly allowed, which is why default deny is safer than trying to list everything bad.
+- `ct state established,related accept` lets replies to connections the server itself opens come back in, and lets ongoing allowed connections continue, without opening any extra ports.
+- `nft -c` checked the syntax before loading, so a typo couldn't leave the server half-configured. On a remote server, also make sure your own SSH rule is correct before applying, or use a timed rollback, so you don't lock yourself out.
+- The final `counter log ... drop` rule counted the blocked attempts. Those counters and logs are useful evidence: repeated drops from one address to many ports look like a scan.
+
+</En>
+<Ur>
+
+- Firewall ke baghair **har service** **dono** clients se pohanch me thi, database samait. Zyada tar systems par yahi default hai: agar program tamam interfaces par sunta ho to jo bhi us tak route kar sake connect kar sakta.
+- Rule set ke saath website **sab ke liye khuli** rahi, SSH **sirf admin host** ke liye khula tha, aur database **dono ke liye band** tha. Database ke liye hamein koi rule chahiye hi nahi tha: `policy drop` har woh cheez band karta jise wazeh ijazat na ho, isi liye default deny har buri cheez list karne ki koshish se zyada mehfooz hai.
+- `ct state established,related accept` server ki khud kholi connections ke replies ko wapas aane deta, aur jaari ijazat wali connections chalne deta, koi izafi port khole baghair.
+- `nft -c` ne load karne se pehle syntax check kiya, isliye typo server ko adhoora configure nahi chhor saka. Door ke server par lagane se pehle apna SSH rule bhi durust hone ka yaqeen karein, ya waqt wala rollback rakhein, taa ke khud bahar band na ho jayen.
+- Aakhri `counter log ... drop` rule ne roki gayi koshishen ginin. Ye counters aur logs faidamand saboot hain: ek address se kai ports par baar baar drops scan jaise lagte hain.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="An IDS with Suricata on captured traffic">
+
+<Tr>
+<En>
+A web server and a client run in two namespaces, and `tcpdump` captures port 80 traffic to `traffic.pcap`. The client makes two normal requests and three suspicious ones: a path traversal, a SQL injection from the `sqlmap` scanner and a probe for a `.env` secrets file. We write four Suricata rules, each with a message and an ID (`sid`), run Suricata in offline mode on the pcap, and read the alerts from its `eve.json` log.
+</En>
+<Ur>
+Do namespaces me ek web server aur ek client chalte, aur `tcpdump` port 80 ki traffic `traffic.pcap` me record karta. Client do aam aur teen mashkook requests karta: path traversal, `sqlmap` scanner se SQL injection aur `.env` secrets file ki talash. Hum chaar Suricata rules likhte, har ek ke saath message aur ID (`sid`), Suricata ko pcap par offline mode me chalate, aur us ke `eve.json` log se alerts parhte hain.
+</Ur>
+</Tr>
+
+```bash
+# Lab: a web server and a client; capture the traffic to a pcap file
+ip netns add web && ip netns add cli
+ip link add eth0 netns web type veth peer name eth0 netns cli
+ip -n web addr add 10.30.0.1/24 dev eth0 && ip -n cli addr add 10.30.0.50/24 dev eth0
+for ns in web cli; do ip -n $ns link set eth0 up; ip -n $ns link set lo up; done
+mkdir -p site && echo shop > site/index.html
+ip netns exec web python3 -m http.server 80 --directory site >/dev/null 2>&1 & SRV=$!
+ip netns exec web tcpdump -i eth0 -s0 -w traffic.pcap -U 'tcp port 80' >/dev/null 2>&1 & CAP=$!
+sleep 1
+get() { ip netns exec cli curl -s -o /dev/null -A "$1" "http://10.30.0.1$2"; }
+get "Mozilla/5.0" "/index.html"                            # normal visitor
+get "Mozilla/5.0" "/products?id=7"                         # normal visitor
+get "Mozilla/5.0" "/download?file=../../../../etc/passwd"  # path traversal attempt
+get "sqlmap/1.8" "/products?id=7%27%20UNION%20SELECT%201--" # SQL injection scanner
+get "Mozilla/5.0" "/.env"                                  # secrets probing
+sleep 1; kill $CAP $SRV; wait 2>/dev/null
+echo "packets captured: $(tcpdump -r traffic.pcap 2>/dev/null | wc -l | awk '{print ($1 > 20) ? "yes" : "no"}')"
+
+# IDS rules: each describes suspicious content and gets an ID (sid)
+cat > local.rules <<'EOF'
+alert http any any -> $HOME_NET any (msg:"Path traversal in URI"; http.uri; content:"../"; sid:1000001; rev:1;)
+alert http any any -> $HOME_NET any (msg:"SQLi UNION SELECT in URI"; http.uri; content:"union"; nocase; content:"select"; nocase; distance:0; sid:1000002; rev:1;)
+alert http any any -> $HOME_NET any (msg:"Known scanner user agent"; http.user_agent; content:"sqlmap"; nocase; sid:1000003; rev:1;)
+alert http any any -> $HOME_NET any (msg:"Probe for .env secrets file"; http.uri; content:"/.env"; endswith; sid:1000004; rev:1;)
+EOF
+mkdir -p logs
+suricata -r traffic.pcap -S local.rules -l logs -k none --set vars.address-groups.HOME_NET="[10.30.0.0/24]" >/dev/null 2>&1
+echo "alerts (from eve.json):"
+python3 - <<'EOF'
+import json
+alerts = [e for e in map(json.loads, open("logs/eve.json")) if e.get("event_type") == "alert"]
+for e in sorted(alerts, key=lambda e: e["alert"]["signature_id"]):
+        print(f'  sid {e["alert"]["signature_id"]}  {e["alert"]["signature"]:<28} {e["src_ip"]} -> {e["http"]["url"]}')
+EOF
+ip netns del web; ip netns del cli
+```
+
+```text output
+packets captured: yes
+alerts (from eve.json):
+  sid 1000001  Path traversal in URI        10.30.0.50 -> /download?file=../../../../etc/passwd
+  sid 1000002  SQLi UNION SELECT in URI     10.30.0.50 -> /products?id=7%27%20UNION%20SELECT%201--
+  sid 1000003  Known scanner user agent     10.30.0.50 -> /products?id=7%27%20UNION%20SELECT%201--
+  sid 1000004  Probe for .env secrets file  10.30.0.50 -> /.env
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The two normal requests produced **no alerts**; the three attack requests produced **four**: the SQL injection request matched both the `UNION SELECT` rule and the scanner user-agent rule. Several independent signals on one request make an alert much more trustworthy.
+- `http.uri` and `http.user_agent` are **sticky buffers**: Suricata parses HTTP itself and lets a rule look only in the URL or only in one header, which is far more precise than searching raw packets. The URI is **normalised** too, which is why `UNION SELECT` matched even though the request sent `%20` for the spaces.
+- Every alert in `eve.json` includes the source IP, the URL and the rule ID, so it can go straight into a SIEM, be correlated with firewall drops, and be looked up later by `sid`.
+- This ran as an **IDS**: it reported but blocked nothing, which is why IDS is the safe way to start. Running the same engine **in line** (for example with NFQUEUE and `drop` rules) makes it an **IPS**; do that only for rules that have proven not to fire on legitimate traffic.
+- Signatures only catch what they describe. A slightly different payload, such as `..%2f` or `UNION/**/SELECT`, can slip past simple rules (see the second challenge), so production rule sets from projects like Emerging Threats are maintained and tuned constantly.
+
+</En>
+<Ur>
+
+- Do aam requests ne **koi alert nahi** diya; teen hamla requests ne **chaar** diye: SQL injection request `UNION SELECT` rule aur scanner user-agent rule dono se mili. Ek request par kai azad ishare alert ko kahin zyada qabil-e-bharosa banate hain.
+- `http.uri` aur `http.user_agent` **sticky buffers** hain: Suricata HTTP khud parse karta aur rule ko sirf URL ya sirf ek header me dekhne deta, jo raw packets me dhoondne se kahin zyada durust hai. URI **normalise** bhi hota, isi liye `UNION SELECT` mila halanke request ne spaces ki jagah `%20` bheja.
+- `eve.json` ke har alert me source IP, URL aur rule ID hai, isliye ye seedha SIEM me ja sakta, firewall drops se joda ja sakta, aur baad me `sid` se dekha ja sakta.
+- Ye **IDS** ki tarah chala: is ne report kiya lekin kuch roka nahi, isi liye IDS shuru karne ka mehfooz tareeqa hai. Wahi engine **line me** chalana (maslan NFQUEUE aur `drop` rules ke saath) ise **IPS** banata; ye sirf un rules ke liye karein jo sabit kar chuke hon ke jaiz traffic par nahi chalte.
+- Signatures sirf woh pakarte jo woh bayan karte. Thora mukhtalif payload, jaise `..%2f` ya `UNION/**/SELECT`, saade rules se bach sakta (doosra challenge dekhein), isliye Emerging Threats jaise projects ke production rule sets musalsal maintain aur tune hote hain.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Default allow with a few blocks">
+
+```text
+policy accept
+tcp dport 23 drop          # block telnet
+tcp dport 3389 drop        # block RDP
+# every other service that ever starts listening is exposed
+```
+
+</Bad>
+<Good title="Default deny with a few allows">
+
+```text
+policy drop
+ct state established,related accept
+tcp dport 443 accept
+ip saddr 10.0.5.0/24 tcp dport 22 accept
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Turning on every IPS rule in blocking mode on day one">
+
+```text
+Enable all 40,000 rules with action drop.
+-> the payment API's normal traffic matches a generic rule; checkout breaks at midnight
+```
+
+</Bad>
+<Good title="Detect first, then block what's proven">
+
+```text
+Run as IDS, review alerts for a few weeks, tune or disable noisy rules,
+then switch a small set of high-confidence rules to drop.
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Broad rules before specific ones**: with first-match evaluation, an early "allow 10.0.0.0/8" overrides later denies.
+- **No egress filtering**: servers that can reach any internet address make malware command-and-control and data theft easy.
+- **Alerts nobody reads**: an IDS without someone triaging its output is only a cost.
+- **Never reviewing rules**: temporary "allow from anywhere" rules stay forever unless someone checks.
+- **Assuming encrypted traffic is visible**: an IDS can't see inside TLS unless it's terminated at a proxy; use endpoint and log-based detection too.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Makhsoos se pehle wasee rules**: first-match me shuru ka "allow 10.0.0.0/8" baad ke denies ko dabata hai.
+- **Egress filtering na hona**: jo servers kisi bhi internet address tak pohanch sakein malware command-and-control aur data chori aasan banate.
+- **Aise alerts jinhe koi nahi parhta**: output sambhalne wale ke baghair IDS sirf kharcha hai.
+- **Rules kabhi review na karna**: aarzi "har jagah se allow" rules hamesha reh jate jab tak koi check na kare.
+- **Ye samajhna ke encrypted traffic nazar aati**: IDS TLS ke andar nahi dekh sakta jab tak proxy par khatam na ho; endpoint aur log par mabni detection bhi istemal karein.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Find the rule-order bug">
+
+<Tr>
+<En>
+Write a first-match firewall evaluator with a default of drop. Apply a buggy rule list where a broad "accept anything from 10.0.0.0/8" comes before a rule that should block an office subnet from the database, and show that a compromised office PC reaches the database. Then fix the order (and remove the broad rule) and show the same packets again.
+</En>
+<Ur>
+Default drop wala first-match firewall evaluator likhein. Aisi ghalat rule list lagayen jis me wasee "10.0.0.0/8 se sab accept" us rule se pehle aaye jo office subnet ko database se rokna chahiye, aur dikhayen ke compromise office PC database tak pohanchta hai. Phir tarteeb theek karein (aur wasee rule hatayen) aur wahi packets dobara dikhayen.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from ipaddress import ip_address, ip_network
+
+def evaluate(rules, pkt, default="drop"):
+    for i, (action, src, port) in enumerate(rules, 1):
+        if ip_address(pkt["src"]) in ip_network(src) and (port == "any" or port == pkt["port"]):
+            return action, i
+    return default, "default"
+
+packets = [
+    {"src": "203.0.113.7", "port": 443},   # internet visitor to the website
+    {"src": "203.0.113.7", "port": 22},    # internet scanner trying SSH
+    {"src": "10.0.5.20",   "port": 22},    # admin laptop
+    {"src": "10.0.9.66",   "port": 5432},  # compromised office PC trying the database
+]
+
+buggy = [  # first match wins, and the broad allow comes first
+    ("accept", "10.0.0.0/8", "any"),
+    ("drop",   "10.0.9.0/24", 5432),
+    ("accept", "0.0.0.0/0", 443),
+    ("accept", "10.0.5.0/24", 22),
+]
+fixed = [  # specific rules first, broad allow removed, default deny does the rest
+    ("drop",   "10.0.9.0/24", 5432),
+    ("accept", "0.0.0.0/0", 443),
+    ("accept", "10.0.5.0/24", 22),
+]
+for name, rules in (("buggy order", buggy), ("fixed", fixed)):
+    print(name)
+    for p in packets:
+        action, rule = evaluate(rules, p)
+        print(f"  {p['src']:<12} :{p['port']:<5} -> {action:<6} (rule {rule})")
+
+# buggy order
+#   203.0.113.7  :443   -> accept (rule 3)
+#   203.0.113.7  :22    -> drop   (rule default)
+#   10.0.5.20    :22    -> accept (rule 1)
+#   10.0.9.66    :5432  -> accept (rule 1)
+# fixed
+#   203.0.113.7  :443   -> accept (rule 2)
+#   203.0.113.7  :22    -> drop   (rule default)
+#   10.0.5.20    :22    -> accept (rule 3)
+#   10.0.9.66    :5432  -> drop   (rule 1)
+```
+
+In the buggy list the admin laptop was also allowed by the broad rule, not the SSH rule, so the SSH rule never did anything. Unused rules are a sign the order is wrong.
+
+</En>
+<Ur>
+
+```text
+from ipaddress import ip_address, ip_network
+
+def evaluate(rules, pkt, default="drop"):
+    for i, (action, src, port) in enumerate(rules, 1):
+        if ip_address(pkt["src"]) in ip_network(src) and (port == "any" or port == pkt["port"]):
+            return action, i
+    return default, "default"
+
+packets = [
+    {"src": "203.0.113.7", "port": 443},   # internet visitor to the website
+    {"src": "203.0.113.7", "port": 22},    # internet scanner trying SSH
+    {"src": "10.0.5.20",   "port": 22},    # admin laptop
+    {"src": "10.0.9.66",   "port": 5432},  # compromised office PC trying the database
+]
+
+buggy = [  # first match wins, and the broad allow comes first
+    ("accept", "10.0.0.0/8", "any"),
+    ("drop",   "10.0.9.0/24", 5432),
+    ("accept", "0.0.0.0/0", 443),
+    ("accept", "10.0.5.0/24", 22),
+]
+fixed = [  # specific rules first, broad allow removed, default deny does the rest
+    ("drop",   "10.0.9.0/24", 5432),
+    ("accept", "0.0.0.0/0", 443),
+    ("accept", "10.0.5.0/24", 22),
+]
+for name, rules in (("buggy order", buggy), ("fixed", fixed)):
+    print(name)
+    for p in packets:
+        action, rule = evaluate(rules, p)
+        print(f"  {p['src']:<12} :{p['port']:<5} -> {action:<6} (rule {rule})")
+
+# buggy order
+#   203.0.113.7  :443   -> accept (rule 3)
+#   203.0.113.7  :22    -> drop   (rule default)
+#   10.0.5.20    :22    -> accept (rule 1)
+#   10.0.9.66    :5432  -> accept (rule 1)
+# fixed
+#   203.0.113.7  :443   -> accept (rule 2)
+#   203.0.113.7  :22    -> drop   (rule default)
+#   10.0.5.20    :22    -> accept (rule 3)
+#   10.0.9.66    :5432  -> drop   (rule 1)
+```
+
+Ghalat list me admin laptop ko bhi SSH rule ke bajaye wasee rule ne ijazat di, isliye SSH rule ne kabhi kuch nahi kiya. Be-istemal rules is baat ki nishani hain ke tarteeb ghalat hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Tune a noisy detection rule">
+
+<Tr>
+<En>
+You have seven labelled URLs: four attacks and three harmless ones that happen to contain `../`, `union` or `select`. Score a naive rule (any `../`, or both words anywhere) by true positives, false positives, missed attacks, precision and recall. Then write a tuned rule that decodes the URL first and requires stronger patterns, and compare.
+</En>
+<Ur>
+Aap ke paas saat label shuda URLs hain: chaar hamle aur teen be-zarar jin me ittefaqan `../`, `union` ya `select` hai. Naive rule (koi bhi `../`, ya dono alfaz kahin bhi) ko true positives, false positives, chhoote hamle, precision aur recall se score karein. Phir aisa tuned rule likhein jo pehle URL decode kare aur mazboot patterns maange, aur muqabla karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+import re
+
+events = [  # (uri, really malicious?)
+    ("/download?file=../../etc/passwd", True),
+    ("/download?file=..%2f..%2fetc%2fshadow", True),
+    ("/docs/guide/../index.html", False),          # harmless relative link a browser sent
+    ("/search?q=union+select+committee", False),    # a user searching for a committee
+    ("/products?id=1 UNION SELECT password FROM users--", True),
+    ("/blog/how-to-select-a-union-rep", False),
+    ("/products?id=1'/**/UNION/**/SELECT/**/1--", True),
+]
+
+def score(rule):
+    tp = sum(1 for u, bad in events if rule(u) and bad)
+    fp = sum(1 for u, bad in events if rule(u) and not bad)
+    fn = sum(1 for u, bad in events if not rule(u) and bad)
+    precision = tp / (tp + fp) if tp + fp else 0
+    recall = tp / (tp + fn) if tp + fn else 0
+    return tp, fp, fn, precision, recall
+
+def decode(u):
+    from urllib.parse import unquote
+    return unquote(u).replace("/**/", " ")
+
+rules = {
+    "naive":  lambda u: "../" in u or ("union" in u.lower() and "select" in u.lower()),
+    "tuned":  lambda u: bool(re.search(r"(\.\./){2,}|\.\./.*(etc|windows)/", decode(u)))
+                        or bool(re.search(r"'?\s*union\s+(all\s+)?select\s", decode(u), re.I) and ("id=" in u or "'" in u)),
+}
+for name, rule in rules.items():
+    tp, fp, fn, p, r = score(rule)
+    print(f"{name:<6} true pos {tp}  false pos {fp}  missed {fn}  precision {p:.0%}  recall {r:.0%}")
+
+# naive  true pos 3  false pos 3  missed 1  precision 50%  recall 75%
+# tuned  true pos 4  false pos 0  missed 0  precision 100%  recall 100%
+```
+
+</En>
+<Ur>
+
+```text
+import re
+
+events = [  # (uri, really malicious?)
+    ("/download?file=../../etc/passwd", True),
+    ("/download?file=..%2f..%2fetc%2fshadow", True),
+    ("/docs/guide/../index.html", False),          # harmless relative link a browser sent
+    ("/search?q=union+select+committee", False),    # a user searching for a committee
+    ("/products?id=1 UNION SELECT password FROM users--", True),
+    ("/blog/how-to-select-a-union-rep", False),
+    ("/products?id=1'/**/UNION/**/SELECT/**/1--", True),
+]
+
+def score(rule):
+    tp = sum(1 for u, bad in events if rule(u) and bad)
+    fp = sum(1 for u, bad in events if rule(u) and not bad)
+    fn = sum(1 for u, bad in events if not rule(u) and bad)
+    precision = tp / (tp + fp) if tp + fp else 0
+    recall = tp / (tp + fn) if tp + fn else 0
+    return tp, fp, fn, precision, recall
+
+def decode(u):
+    from urllib.parse import unquote
+    return unquote(u).replace("/**/", " ")
+
+rules = {
+    "naive":  lambda u: "../" in u or ("union" in u.lower() and "select" in u.lower()),
+    "tuned":  lambda u: bool(re.search(r"(\.\./){2,}|\.\./.*(etc|windows)/", decode(u)))
+                        or bool(re.search(r"'?\s*union\s+(all\s+)?select\s", decode(u), re.I) and ("id=" in u or "'" in u)),
+}
+for name, rule in rules.items():
+    tp, fp, fn, p, r = score(rule)
+    print(f"{name:<6} true pos {tp}  false pos {fp}  missed {fn}  precision {p:.0%}  recall {r:.0%}")
+
+# naive  true pos 3  false pos 3  missed 1  precision 50%  recall 75%
+# tuned  true pos 4  false pos 0  missed 0  precision 100%  recall 100%
+```
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What does default deny mean for a firewall?">
+<Option>Deny traffic from known bad IPs</Option>
+<Option correct>Block everything unless a rule explicitly allows it</Option>
+<Option>Deny all outbound traffic</Option>
+<Explanation>New services stay closed until someone opens them on purpose.</Explanation>
+</Question>
+<Question q="Why does a stateful firewall need the established,related rule?">
+<Option>To log every packet</Option>
+<Option correct>So replies to allowed or self-started connections get back in without opening ports</Option>
+<Option>To block scans</Option>
+<Explanation>It tracks connections instead of judging each packet alone.</Explanation>
+</Question>
+<Question q="What is the key difference between an IDS and an IPS?">
+<Option>An IDS is hardware</Option>
+<Option correct>An IPS sits in line and can block; an IDS only alerts</Option>
+<Option>An IPS only reads logs</Option>
+<Explanation>Blocking is more powerful but riskier.</Explanation>
+</Question>
+<Question q="A rule alerts on a blog URL about choosing a union representative. What is this?">
+<Option>A true positive</Option>
+<Option correct>A false positive</Option>
+<Option>A false negative</Option>
+<Explanation>Harmless activity triggered the alert.</Explanation>
+</Question>
+<Question q="Rules are first-match. Where should a specific deny go relative to a broad allow?">
+<Option>After it</Option>
+<Option correct>Before it</Option>
+<Option>Order doesn't matter</Option>
+<Explanation>Otherwise the broad allow matches first and the deny never runs.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Firewalls filter by address, port, protocol and state; start from default deny and allow only what's needed.
+- Order matters with first-match rules: specific before broad, and review rules regularly.
+- Allowed traffic still carries attacks; an IDS watches it and alerts, an IPS can block in line.
+- Signatures are precise but narrow; anomaly detection is broad but noisier; tune for your traffic.
+- Start in detect mode, measure false positives, then block only proven rules.
+
+</En>
+<Ur>
+
+- Firewalls address, port, protocol aur state se filter karti; default deny se shuru karein aur sirf zaroori cheez allow karein.
+- First-match rules me tarteeb ahem: makhsoos pehle, wasee baad me, aur rules baqaidgi se review karein.
+- Ijazat wali traffic me bhi hamle hote; IDS use dekhta aur alert karta, IPS line me rok sakta.
+- Signatures durust lekin tang; anomaly detection wasee lekin zyada shor wali; apni traffic ke liye tune karein.
+- Detect mode me shuru karein, false positives naapein, phir sirf sabit shuda rules block karein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about firewalls and IDS">
+
+**nftables vs iptables.** nftables replaced iptables on modern Linux with one tool for IPv4, IPv6 and more, sets and maps for fast matching, and atomic rule set loading. Tools like `ufw` and `firewalld` are friendlier front ends.
+
+**Cloud firewalls.** Security groups (stateful, per instance) and network ACLs (stateless, per subnet) are the cloud equivalents; infrastructure as code keeps them reviewable.
+
+**Suricata rule anatomy.** Action (alert, drop), protocol, addresses and ports, then options: `msg`, content matches with buffers and modifiers (`nocase`, `distance`, `endswith`), `flow`, thresholds, and `sid` and `rev` for tracking.
+
+**Network vs host visibility.** Network IDS sees traffic between systems but not inside TLS or on the host; HIDS and EDR see processes and files. Mature teams use both, plus logs from applications and identity providers.
+
+**Zeek.** A network monitoring tool that writes detailed logs of every connection, DNS query and HTTP request, often used alongside Suricata for investigations.
+
+</DeepDive>
+
+<DeepDive title="Real world: the temporary rule that stayed for three years">
+
+During a migration, an engineer added a firewall rule allowing the database port from anywhere "for one afternoon" so a contractor could copy data. Nobody removed it. Three years later, an attacker scanning the internet found the database, guessed a weak password and copied the customer table.
+
+The company had an IDS, but it only watched the web segment, not the database subnet, and the database traffic was encrypted.
+
+The fixes:
+
+1. Firewall rules managed as code, with an owner and an expiry date on every exception.
+2. A weekly report of rules allowing access from `0.0.0.0/0` to anything except the website.
+3. IDS and flow logs extended to every segment, and alerts on new external connections to databases.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Default deny in both directions** where you can, especially egress from servers.
+- **Every rule has an owner and a reason**; review them on a schedule and remove what's unused.
+- **Test rules before and after changes**: a reachability matrix like the one in this lesson catches mistakes.
+- **Tune detection to your traffic**: measure precision and recall, keep the rules that pull their weight.
+- **Protect the tools**: management interfaces of firewalls and IDS are high-value targets.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is the difference between a stateless and a stateful firewall?">
+A stateless firewall evaluates each packet on its own using header fields. A stateful firewall tracks connections, so it can allow return traffic for established connections automatically and drop packets that don't belong to any known connection.
+</QA>
+
+<QA q="Explain the difference between an IDS and an IPS.">
+An IDS monitors traffic or logs and raises alerts but doesn't stop anything; it often receives a copy of traffic. An IPS sits in line with traffic and can drop or modify malicious packets, which provides protection but risks blocking legitimate traffic on false positives.
+</QA>
+
+<QA q="What are signature-based and anomaly-based detection?">
+Signature-based detection matches known patterns of malicious activity, which is precise but misses new attacks. Anomaly-based detection learns normal behaviour and flags deviations, which can catch unknown attacks but produces more false positives.
+</QA>
+
+<QA q="Why is rule order important in firewalls?">
+Most firewalls use first-match evaluation, so a broad rule placed before a specific one will match first and the specific rule never applies. Specific rules, especially denies, should come before broader allows.
+</QA>
+
+<QA q="How would you reduce false positives from an IDS?">
+Tune rules to your environment by narrowing them to the right buffers and hosts, adding thresholds, suppressing known benign sources, disabling rules irrelevant to your systems, and measuring precision against reviewed alerts over time.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Firewall">Device or software filtering traffic by rules.</Term>
+  <Term name="Default deny">Block everything not explicitly allowed.</Term>
+  <Term name="Stateless filtering">Judging each packet independently.</Term>
+  <Term name="Stateful firewall">Filtering with connection tracking.</Term>
+  <Term name="Security group">Cloud stateful firewall for instances.</Term>
+  <Term name="Egress filtering">Restricting outbound traffic.</Term>
+  <Term name="WAF">Firewall for HTTP applications.</Term>
+  <Term name="IDS">System that detects intrusions and alerts.</Term>
+  <Term name="IPS">In-line system that blocks intrusions.</Term>
+  <Term name="HIDS">Host-based intrusion detection.</Term>
+  <Term name="Signature">Pattern describing known malicious traffic.</Term>
+  <Term name="Anomaly detection">Flagging deviations from normal.</Term>
+  <Term name="False positive">Alert on benign activity.</Term>
+  <Term name="False negative">Undetected malicious activity.</Term>
+  <Term name="Suricata">Open-source IDS, IPS and network monitor.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add an egress policy to the nftables lab so the server can only reach a DNS server and a package mirror.
+2. Write a Suricata rule that alerts on requests for `/wp-login.php` and test it on a new pcap.
+3. Add a threshold so the scanner rule alerts once per source per minute.
+4. Run `ufw` on a VM and compare its generated rules with hand-written nftables.
+5. Convert the lab's matrix test into a script that runs after every firewall change.
+
+</DeepDive>
+
+Next: **Packet Analysis with Wireshark**: reading network traffic packet by packet.
