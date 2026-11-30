@@ -1,0 +1,828 @@
+---
+title: "Packet Analysis with Wireshark"
+summary: "Packet analysis means reading the actual traffic on a network to troubleshoot problems and investigate attacks, and Wireshark with its command-line twin tshark is the standard tool. Learn from zero capture versus display filters, how to read layers, flags and fields, following a TCP stream, and the questions an analyst asks of a capture. Then capture real traffic in a network namespace lab and use tshark to show the three-way handshakes, HTTP requests and responses, only the errors, clean connection teardown and a reassembled conversation. Next compare the same login over HTTP and HTTPS: the password appears in plain form on port 80, while port 443 shows only the site name in the ClientHello, TLS 1.3 and encrypted records. Includes spotting a port scan from SYN and RST patterns and finding a regular malware-style beacon that isn't a top talker. Verified with tcpdump, tshark 4.2 and Python 3.13."
+level: intermediate
+minutes: 40
+prerequisites: ["Firewalls, IDS and IPS", "The TCP Handshake and Connection States"]
+tags: ["security", "networking", "Wireshark", "tshark", "packet analysis"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Logs tell you what a program **says** happened; packets show what **actually** crossed the wire. **Packet analysis** is reading that traffic to troubleshoot ("why does this connection fail?") and to investigate ("what did this host send to that address?"). **Wireshark** is the standard graphical tool, and **tshark** is the same engine on the command line, which is handy on servers and in scripts. A capture is usually made with **tcpdump** or Wireshark into a **pcap** file. Two kinds of filter matter: a **capture filter** (BPF syntax, like `tcp port 80`) decides what gets recorded, and a **display filter** (Wireshark syntax, like `http.response.code >= 400` or `tcp.flags.syn == 1`) decides what you see in a capture you already have. Wireshark **dissects** each packet into layers (Ethernet, IP, TCP, HTTP or TLS) and names every field, so you can filter and extract exactly what you need. **Follow TCP Stream** reassembles a whole conversation. For security, packet analysis shows scans (many SYNs, many RSTs), beacons (regular small connections to one host), data theft (large uploads), and, importantly, **what an attacker on the path can see**: anything sent over plain HTTP is readable, while TLS hides the content and leaves only metadata like addresses, timing, sizes and the server name. Capture only traffic you're authorised to capture: packets can contain passwords and personal data.
+</En>
+<Ur>
+Logs batate ke program **kehta** kya hua; packets dikhate ke wire par **asal me** kya guzra. **Packet analysis** us traffic ko parhna hai, masla hal karne ke liye ("ye connection kyun nakam hai?") aur tehqeeq ke liye ("is host ne us address ko kya bheja?"). **Wireshark** mayari graphical tool hai, aur **tshark** wahi engine command line par, jo servers aur scripts me kaam ka hai. Capture aam tor par **tcpdump** ya Wireshark se **pcap** file me banta hai. Do qism ke filter ahem hain: **capture filter** (BPF syntax, jaise `tcp port 80`) tay karta kya record ho, aur **display filter** (Wireshark syntax, jaise `http.response.code >= 400` ya `tcp.flags.syn == 1`) tay karta ke pehle se mojood capture me aap kya dekhein. Wireshark har packet ko layers (Ethernet, IP, TCP, HTTP ya TLS) me **dissect** karta aur har field ko naam deta, taa ke aap theek wahi filter aur nikal sakein jo chahiye. **Follow TCP Stream** poori guftagu dobara jorta hai. Security ke liye packet analysis scans (bohat se SYNs, bohat se RSTs), beacons (ek host ko baqaida chhoti connections), data chori (bare uploads), aur sab se ahem, **raaste par baitha hamla awar kya dekh sakta**, dikhata hai: saade HTTP par bheji har cheez parhne layak hai, jabke TLS content chhupata aur sirf addresses, timing, sizes aur server naam jaisa metadata chhorta hai. Sirf woh traffic capture karein jis ki aap ko ijazat ho: packets me passwords aur zaati data ho sakta hai.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Task | Wireshark / tshark |
+| --- | --- |
+| Capture to a file | `tcpdump -i eth0 -w out.pcap 'tcp port 80'` |
+| Read a capture | `tshark -r out.pcap` |
+| Display filter | `-Y 'http.request'` |
+| Pick fields | `-T fields -e ip.src -e http.request.uri` |
+| Follow a conversation | `-q -z follow,tcp,ascii,0` (GUI: Follow TCP Stream) |
+| Hex and bytes | `-x` |
+
+| Useful display filters | Shows |
+| --- | --- |
+| `tcp.flags.syn == 1 and tcp.flags.ack == 0` | connection attempts |
+| `tcp.flags.reset == 1` | refused or aborted connections |
+| `http.response.code >= 400` | errors |
+| `dns.qry.name contains "example"` | DNS lookups for a name |
+| `tls.handshake.type == 1` | TLS ClientHello (with SNI) |
+| `ip.addr == 10.0.3.17` | everything to or from a host |
+
+</En>
+<Ur>
+
+| Kaam | Wireshark / tshark |
+| --- | --- |
+| File me capture | `tcpdump -i eth0 -w out.pcap 'tcp port 80'` |
+| Capture parhna | `tshark -r out.pcap` |
+| Display filter | `-Y 'http.request'` |
+| Fields chunna | `-T fields -e ip.src -e http.request.uri` |
+| Guftagu follow karna | `-q -z follow,tcp,ascii,0` (GUI: Follow TCP Stream) |
+| Hex aur bytes | `-x` |
+
+| Kaam ke display filters | Dikhata |
+| --- | --- |
+| `tcp.flags.syn == 1 and tcp.flags.ack == 0` | connection ki koshishen |
+| `tcp.flags.reset == 1` | radd ya toote connections |
+| `http.response.code >= 400` | errors |
+| `dns.qry.name contains "example"` | kisi naam ke DNS lookups |
+| `tls.handshake.type == 1` | TLS ClientHello (SNI ke saath) |
+| `ip.addr == 10.0.3.17` | kisi host se ya ko sab kuch |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Packets are ground truth when logs are missing, wrong or deleted by an attacker.
+- Analysts use captures to confirm alerts, scope incidents and extract indicators.
+- Seeing your own traffic shows exactly what an eavesdropper would see, and why encryption matters.
+
+</En>
+<Ur>
+
+- Jab logs ghayab, ghalat ya hamla awar ne delete kar diye hon to packets asal sach hain.
+- Analysts captures se alerts tasdeeq karte, incidents ka daira tay karte aur indicators nikalte hain.
+- Apni traffic dekhna theek dikhata ke chupke se sunne wala kya dekhega, aur encryption kyun ahem hai.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Approach |
+| --- | --- |
+| Connection fails or hangs | look for SYN without SYN/ACK (filtered) or RST (closed) |
+| Slow application | look at retransmissions and gaps between request and response |
+| IDS alert on a host | pull the pcap around the alert and follow the stream |
+| Suspected malware | look for beacons, odd DNS, unexpected destinations |
+| Checking an app's security | confirm nothing sensitive goes out unencrypted |
+
+</En>
+<Ur>
+
+| Halat | Tareeqa |
+| --- | --- |
+| Connection nakam ya atak jaye | SYN/ACK ke baghair SYN (filtered) ya RST (band) dekhein |
+| Dheemi application | retransmissions aur request-response ke beech waqfe dekhein |
+| Host par IDS alert | alert ke gird ka pcap nikalein aur stream follow karein |
+| Malware ka shak | beacons, ajeeb DNS, ghair mutawaqqa manzilen dekhein |
+| App ki security check | yaqeen karein ke koi hassas cheez be-encrypt bahar na jaye |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+tcpdump -i eth0 -s0 -w web.pcap 'tcp port 80 or tcp port 443'     # capture (capture filter)
+tshark -r web.pcap -Y 'http.request' \
+       -T fields -e ip.src -e http.request.method -e http.request.uri   # display filter + fields
+tshark -r web.pcap -q -z follow,tcp,ascii,0                          # reassemble stream 0
+```
+
+</En>
+<Ur>
+
+```text
+tcpdump -i eth0 -s0 -w web.pcap 'tcp port 80 or tcp port 443'     # capture (capture filter)
+tshark -r web.pcap -Y 'http.request' \
+       -T fields -e ip.src -e http.request.method -e http.request.uri   # display filter + fields
+tshark -r web.pcap -q -z follow,tcp,ascii,0                          # reassemble stream 0
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a sorting office that photocopies every envelope**.
+
+- The **capture** is the stack of photocopies; a **capture filter** decides which envelopes get copied at all ("only mail to the bank").
+- A **display filter** is searching the stack afterwards: "show me only envelopes stamped RETURNED" (`http.response.code >= 400`).
+- **Dissecting** a packet is reading the envelope's layers: the outside address (IP), the department and room (port), the letter inside (HTTP).
+- A **postcard** (plain HTTP) can be read by everyone who handles it. A **sealed envelope** (TLS) shows only the address, the size and when it was sent; the letter stays private.
+- **Follow TCP Stream** is lining up every letter between two people in order, so you can read the whole conversation.
+
+</En>
+<Ur>
+
+**Aisa sorting daftar socheyn jo har lifafe ki photocopy karta.**
+
+- **Capture** photocopies ka dher hai; **capture filter** tay karta ke kaun se lifafe copy hon ("sirf bank ko dak").
+- **Display filter** baad me dher me dhoondna hai: "sirf woh lifafe dikhao jin par WAPAS ki mohr hai" (`http.response.code >= 400`).
+- Packet **dissect** karna lifafe ki tehen parhna hai: bahar ka address (IP), department aur kamra (port), andar ka khat (HTTP).
+- **Postcard** (saada HTTP) har sambhalne wala parh sakta. **Band lifafa** (TLS) sirf address, size aur bhejne ka waqt dikhata; khat raaz rehta hai.
+- **Follow TCP Stream** do logon ke darmiyan har khat ko tarteeb se rakhna hai, taa ke aap poori guftagu parh sakein.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **pcap** | Packet capture file | `web.pcap` |
+| **tcpdump** | Command-line capture tool | `tcpdump -w` |
+| **tshark** | Wireshark's command-line version | `tshark -r` |
+| **Capture filter** | BPF filter applied while recording | `tcp port 80` |
+| **Display filter** | Wireshark filter on an existing capture | `http.request` |
+| **Dissector** | Code that decodes a protocol | HTTP, TLS dissectors |
+| **Field** | Named value in a dissected packet | `ip.src`, `tcp.flags.syn` |
+| **Follow stream** | Reassemble one conversation | TCP stream 0 |
+| **SNI** | Server name sent in the TLS ClientHello | `shop.example` |
+| **Retransmission** | Packet sent again after no ACK | sign of loss |
+| **Beacon** | Regular check-ins to a controller | every 60 s |
+| **Span port / tap** | Way to copy switch traffic to a sensor | IDS feed |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **pcap** | Packet capture file | `web.pcap` |
+| **tcpdump** | Command line capture tool | `tcpdump -w` |
+| **tshark** | Wireshark ka command line version | `tshark -r` |
+| **Capture filter** | Record karte waqt BPF filter | `tcp port 80` |
+| **Display filter** | Mojood capture par Wireshark filter | `http.request` |
+| **Dissector** | Protocol decode karne wala code | HTTP, TLS dissectors |
+| **Field** | Dissect packet me naam wali value | `ip.src`, `tcp.flags.syn` |
+| **Follow stream** | Ek guftagu dobara jorna | TCP stream 0 |
+| **SNI** | TLS ClientHello me bheja server naam | `shop.example` |
+| **Retransmission** | ACK na milne par dobara bheja packet | nuqsan ki nishani |
+| **Beacon** | Controller ko baqaida haaziri | har 60 s |
+| **Span port / tap** | Switch traffic sensor tak copy karne ka tareeqa | IDS feed |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Capture web traffic and read it with display filters">
+
+<Tr>
+<En>
+We create a client and a web server in two network namespaces linked directly, start `tcpdump` on the server side, and make two requests: one for a page that exists and one for a missing page. Then we read the capture with **tshark** five ways: the SYN packets of each handshake, the HTTP requests and responses as fields, only error responses, a count of FIN and RST packets, and the first conversation reassembled with **follow**.
+</En>
+<Ur>
+Hum do network namespaces me client aur web server banate jo seedha jure hain, server ki taraf `tcpdump` chalate, aur do requests karte: ek mojood page ke liye aur ek ghayab page ke liye. Phir capture ko **tshark** se paanch tareeqon se parhte: har handshake ke SYN packets, fields ki tarah HTTP requests aur responses, sirf error responses, FIN aur RST packets ki ginti, aur **follow** se dobara jori pehli guftagu.
+</Ur>
+</Tr>
+
+```bash
+# Lab: client 10.40.0.50 and web server 10.40.0.1, traffic captured on the server side
+ip netns add pa-srv && ip netns add pa-cli
+ip link add eth0 netns pa-srv type veth peer name eth0 netns pa-cli
+ip -n pa-srv addr add 10.40.0.1/24 dev eth0 && ip -n pa-cli addr add 10.40.0.50/24 dev eth0
+for ns in pa-srv pa-cli; do ip -n $ns link set eth0 up; ip -n $ns link set lo up; done
+mkdir -p site && echo "<h1>Shop</h1>" > site/index.html
+ip netns exec pa-srv python3 -m http.server 80 --directory site >/dev/null 2>&1 & SRV=$!
+ip netns exec pa-srv tcpdump -i eth0 -s0 -U -w web.pcap >/dev/null 2>&1 & CAP=$!
+sleep 1
+ip netns exec pa-cli curl -s --noproxy '*' -o /dev/null http://10.40.0.1/index.html
+ip netns exec pa-cli curl -s --noproxy '*' -o /dev/null http://10.40.0.1/missing.html
+sleep 1; kill $CAP $SRV; wait 2>/dev/null
+
+echo "--- 1. the TCP handshakes (display filter: SYN set)"
+tshark -r web.pcap -Y 'tcp.flags.syn == 1' -T fields -e ip.src -e ip.dst -e tcp.flags.str 2>/dev/null
+echo "--- 2. HTTP requests and responses"
+tshark -r web.pcap -Y 'http.request' -T fields -e ip.src -e http.request.method -e http.request.uri 2>/dev/null
+tshark -r web.pcap -Y 'http.response' -T fields -e ip.src -e http.response.code -e http.response.phrase 2>/dev/null
+echo "--- 3. errors only (display filter: status >= 400)"
+tshark -r web.pcap -Y 'http.response.code >= 400' -T fields -e http.response.code -e http.response_for.uri 2>/dev/null
+echo "--- 4. the connections ended cleanly (FIN from each side)"
+echo "FIN packets: $(tshark -r web.pcap -Y 'tcp.flags.fin == 1' 2>/dev/null | wc -l)  RST packets: $(tshark -r web.pcap -Y 'tcp.flags.reset == 1' 2>/dev/null | wc -l)"
+echo "--- 5. reassembled conversation (Follow TCP Stream), first request"
+tshark -r web.pcap -q -z follow,tcp,ascii,0 2>/dev/null | grep -E '^(GET|HTTP/|Host:|Content-type:)'
+ip netns del pa-srv; ip netns del pa-cli
+```
+
+```text output
+--- 1. the TCP handshakes (display filter: SYN set)
+10.40.0.50	10.40.0.1	··········S·
+10.40.0.1	10.40.0.50	·······A··S·
+10.40.0.50	10.40.0.1	··········S·
+10.40.0.1	10.40.0.50	·······A··S·
+--- 2. HTTP requests and responses
+10.40.0.50	GET	/index.html
+10.40.0.50	GET	/missing.html
+10.40.0.1	200	OK
+10.40.0.1	404	File not found
+--- 3. errors only (display filter: status >= 400)
+404	http://10.40.0.1/missing.html
+--- 4. the connections ended cleanly (FIN from each side)
+FIN packets: 4  RST packets: 0
+--- 5. reassembled conversation (Follow TCP Stream), first request
+GET /index.html HTTP/1.1
+Host: 10.40.0.1
+HTTP/1.0 200 OK
+Content-type: text/html
+```
+
+<Happened>
+<Tr>
+<En>
+
+- `tcp.flags.syn == 1` showed **two handshakes**: the client's `S` (SYN) and the server's `A` plus `S` (SYN/ACK) for each request, because curl opened a new connection each time. The flag string shows one position per TCP flag, with dots for flags that aren't set. A SYN without a SYN/ACK would mean the server or a firewall ignored it.
+- With `-T fields` we pulled exactly the fields we wanted: method and URI for requests, status code and phrase for responses. This is how you turn a capture into a clean table for a report or script.
+- The display filter `http.response.code >= 400` found the **404** and, thanks to `http.response_for.uri`, which request caused it. Display filters understand protocol fields, so you filter by meaning, not by searching raw bytes.
+- **4 FIN and 0 RST** packets: each side closed each of the two connections politely. A stream of RSTs would point to refused connections (closed ports) or something aborting them.
+- **Follow TCP stream 0** printed the first conversation as text: the GET request and the response headers. In the Wireshark GUI this is the same as right-click, Follow, TCP Stream, and it's the quickest way to see what a client really sent.
+
+</En>
+<Ur>
+
+- `tcp.flags.syn == 1` ne **do handshakes** dikhaye: har request ke liye client ka `S` (SYN) aur server ka `A` aur `S` (SYN/ACK), kyunke curl ne har dafa nayi connection kholi. Flag string har TCP flag ki ek jagah dikhati, na lage flags ke liye nuqte. SYN/ACK ke baghair SYN ka matlab hota ke server ya firewall ne ise nazar andaaz kiya.
+- `-T fields` se hum ne theek woh fields nikale jo chahiye the: requests ke liye method aur URI, responses ke liye status code aur phrase. Isi tarah capture ko report ya script ke liye saaf table me badalte hain.
+- Display filter `http.response.code >= 400` ne **404** dhoonda aur, `http.response_for.uri` ki badaulat, kis request ne ise paida kiya. Display filters protocol fields samajhte, isliye aap matlab se filter karte, raw bytes me dhoond kar nahi.
+- **4 FIN aur 0 RST** packets: har taraf ne dono connections tameez se band kin. RSTs ka silsila radd connections (band ports) ya kisi ke unhe torne ki taraf ishara karta.
+- **Follow TCP stream 0** ne pehli guftagu text ki tarah print ki: GET request aur response headers. Wireshark GUI me ye right-click, Follow, TCP Stream jaisa hai, aur client ne waqai kya bheja dekhne ka sab se tez tareeqa hai.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="What an observer sees: HTTP versus HTTPS">
+
+<Tr>
+<En>
+In the same kind of lab we create a self-signed certificate for `shop.example` and run two servers: plain HTTP on port 80 and HTTPS on port 443. The client sends the **same login form** to both while we capture. Then we look at the capture as an observer would: the decoded form on port 80, the TLS handshake fields on port 443, and a search for the password in the raw TCP payload bytes of each port.
+</En>
+<Ur>
+Isi tarah ke lab me hum `shop.example` ke liye self-signed certificate banate aur do servers chalate: port 80 par saada HTTP aur port 443 par HTTPS. Capture ke dauran client dono ko **wahi login form** bhejta hai. Phir capture ko us tarah dekhte jaise dekhne wala dekhega: port 80 par decode hua form, port 443 par TLS handshake fields, aur har port ke raw TCP payload bytes me password ki talash.
+</Ur>
+</Tr>
+
+```bash
+# Same lab, now comparing a login over plain HTTP with the same login over HTTPS
+ip netns add pa-srv && ip netns add pa-cli
+ip link add eth0 netns pa-srv type veth peer name eth0 netns pa-cli
+ip -n pa-srv addr add 10.40.0.1/24 dev eth0 && ip -n pa-cli addr add 10.40.0.50/24 dev eth0
+for ns in pa-srv pa-cli; do ip -n $ns link set eth0 up; ip -n $ns link set lo up; done
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 1 \
+  -subj "/CN=shop.example" -addext "subjectAltName=DNS:shop.example" 2>/dev/null
+mkdir -p site && echo ok > site/login
+cat > tls_server.py <<'EOF'
+import http.server, ssl
+srv = http.server.HTTPServer(("0.0.0.0", 443), http.server.SimpleHTTPRequestHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain("cert.pem", "key.pem")
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+EOF
+ip netns exec pa-srv python3 -m http.server 80 --directory site >/dev/null 2>&1 & S1=$!
+ip netns exec pa-srv python3 tls_server.py >/dev/null 2>&1 & S2=$!
+ip netns exec pa-srv tcpdump -i eth0 -s0 -U -w login.pcap >/dev/null 2>&1 & CAP=$!
+sleep 1
+login='user=jane&password=Tram-Lantern-42'
+ip netns exec pa-cli curl -s --noproxy '*' -o /dev/null -X POST -d "$login" http://10.40.0.1/login
+ip netns exec pa-cli curl -s --noproxy '*' -o /dev/null -X POST -d "$login" --cacert cert.pem \
+  --resolve shop.example:443:10.40.0.1 https://shop.example/login
+sleep 1; kill $CAP $S1 $S2 2>/dev/null; wait 2>/dev/null
+
+echo "--- port 80 (HTTP): what anyone on the path can read"
+tshark -r login.pcap -Y 'urlencoded-form' -T fields -e urlencoded-form.key -e urlencoded-form.value 2>/dev/null
+echo "--- port 443 (HTTPS): what the same observer sees"
+tshark -r login.pcap -Y 'tls.handshake.type == 1' -T fields -e tls.handshake.extensions_server_name 2>/dev/null | sed 's/^/ClientHello SNI (site name, not encrypted): /'
+tshark -r login.pcap -Y 'tls.handshake.type == 2' -T fields -e tls.handshake.extensions.supported_version 2>/dev/null | sed 's/^/negotiated version: /; s/0x0304/0x0304 (TLS 1.3)/'
+echo "TLS records carrying application data: $(tshark -r login.pcap -Y 'tls.app_data' 2>/dev/null | wc -l | awk '{print ($1>0)?"yes":"no"}')"
+payload() { tshark -r login.pcap -Y "tcp.port == $1 and tcp.len > 0" -T fields -e tcp.payload 2>/dev/null | python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read().replace(chr(10), '')))"; }
+echo "password found in port 80 bytes:  $(payload 80 | grep -ac Tram-Lantern-42)"
+echo "password found in port 443 bytes: $(payload 443 | grep -ac Tram-Lantern-42)"
+ip netns del pa-srv; ip netns del pa-cli
+```
+
+```text output
+--- port 80 (HTTP): what anyone on the path can read
+user,password	jane,Tram-Lantern-42
+--- port 443 (HTTPS): what the same observer sees
+ClientHello SNI (site name, not encrypted): shop.example
+negotiated version: 0x0304 (TLS 1.3)
+TLS records carrying application data: yes
+password found in port 80 bytes:  1
+password found in port 443 bytes: 0
+```
+
+<Happened>
+<Tr>
+<En>
+
+- On **port 80**, Wireshark's form dissector showed the field names and values directly: `jane` and the password. Anyone who can capture traffic on the path (a compromised router, shared Wi-Fi, an ARP-spoofing attacker) can read it this easily.
+- On **port 443**, the observer saw the **server name** `shop.example` in the ClientHello (SNI), that **TLS 1.3** was negotiated (`0x0304`), and that encrypted application data followed. That metadata still matters for privacy (which site, when, how much), but not the content.
+- Searching the raw payload bytes found the password **once on port 80** and **zero times on port 443**.
+- This is also the analyst's limit: an IDS or Wireshark can't see inside TLS without the keys. Teams inspect encrypted traffic at a proxy that terminates TLS, or log at the endpoint, or (in a lab) use the `SSLKEYLOGFILE` key log so Wireshark can decrypt their own test traffic.
+
+</En>
+<Ur>
+
+- **Port 80** par Wireshark ke form dissector ne fields ke naam aur values seedha dikhaye: `jane` aur password. Raaste par traffic capture kar sakne wala koi bhi (compromise router, mushtarka Wi-Fi, ARP spoofing karne wala hamla awar) ise itni aasani se parh sakta.
+- **Port 443** par dekhne wale ne ClientHello (SNI) me **server naam** `shop.example` dekha, ke **TLS 1.3** tay hua (`0x0304`), aur baad me encrypted application data aaya. Woh metadata privacy ke liye ab bhi ahem hai (kaun si site, kab, kitna), lekin content nahi.
+- Raw payload bytes me dhoondne par password **port 80 par ek dafa** aur **port 443 par sifar dafa** mila.
+- Ye analyst ki hadd bhi hai: IDS ya Wireshark keys ke baghair TLS ke andar nahi dekh sakte. Teams encrypted traffic ko TLS khatam karne wale proxy par jaanchti, ya endpoint par log karti, ya (lab me) `SSLKEYLOGFILE` key log istemal karti taa ke Wireshark apni test traffic decrypt kar sake.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Capturing everything, then drowning">
+
+```text
+tcpdump -i any -w everything.pcap      # hours later: 40 GB, no idea where to look
+```
+
+</Bad>
+<Good title="Capture what you need, then filter by meaning">
+
+```text
+tcpdump -i eth0 -w case.pcap 'host 10.0.3.17 and (tcp port 443 or udp port 53)'
+tshark -r case.pcap -Y 'dns.qry.name or tls.handshake.type == 1' -T fields -e dns.qry.name -e tls.handshake.extensions_server_name
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Mixing up the two filter languages">
+
+```text
+tcpdump -i eth0 'http.request'            # display filter syntax: tcpdump doesn't understand it
+tshark -r a.pcap -Y 'tcp port 80'         # capture syntax: not a valid display filter
+```
+
+</Bad>
+<Good title="BPF for capture, Wireshark syntax for display">
+
+```text
+tcpdump -i eth0 'tcp port 80'
+tshark -r a.pcap -Y 'tcp.port == 80 and http.request'
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Capturing without authorisation**: packets contain personal data and credentials; follow policy and law.
+- **Keeping captures forever or sharing them casually**: treat pcaps as sensitive; delete when the case is closed.
+- **Capturing on the wrong point**: traffic between two hosts on a switch may never pass your machine; use a span port or capture on an endpoint.
+- **Trusting timestamps blindly** across devices with different clocks.
+- **Forgetting snaplen**: truncated packets hide payloads; use `-s0` for full packets when you need content.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Ijazat ke baghair capture karna**: packets me zaati data aur credentials hote; policy aur qanoon follow karein.
+- **Captures hamesha rakhna ya be-parwahi se share karna**: pcaps ko hassas samjhein; case band hone par delete karein.
+- **Ghalat jagah capture karna**: switch par do hosts ki traffic shayad aap ki machine se guzre hi nahi; span port istemal karein ya endpoint par capture karein.
+- **Mukhtalif ghariyon wale devices me timestamps par andha bharosa**.
+- **Snaplen bhool jana**: kati hui packets payloads chhupati; content chahiye to poore packets ke liye `-s0` istemal karein.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Spot a port scan from SYN and RST patterns">
+
+<Tr>
+<En>
+You've exported SYN-related packets from a capture as (source, destination, port, flags). Find sources that sent SYNs to five or more ports, and for each scanned port decide whether it was **open** (SYN/ACK came back), **closed** (RST) or **filtered** (no reply). Make sure a normal visitor isn't flagged.
+</En>
+<Ur>
+Aap ne capture se SYN wale packets (source, destination, port, flags) ki shakal me export kiye hain. Woh sources dhoondein jinhon ne paanch ya zyada ports ko SYNs bheje, aur har scan hue port ke liye tay karein ke woh **open** (SYN/ACK wapas aaya), **closed** (RST) ya **filtered** (koi jawab nahi) tha. Yaqeeni banayen ke aam visitor nishan zad na ho.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from collections import defaultdict
+
+# (src, dst, dst_port, tcp flags) as you'd export them from Wireshark with a 'tcp.flags.syn == 1' filter
+packets = [
+    ("203.0.113.9", "10.40.0.1", 22, "S"), ("10.40.0.1", "203.0.113.9", 22, "SA"),
+    ("203.0.113.9", "10.40.0.1", 23, "S"), ("10.40.0.1", "203.0.113.9", 23, "RA"),
+    ("203.0.113.9", "10.40.0.1", 80, "S"), ("10.40.0.1", "203.0.113.9", 80, "SA"),
+    ("203.0.113.9", "10.40.0.1", 443, "S"), ("10.40.0.1", "203.0.113.9", 443, "SA"),
+    ("203.0.113.9", "10.40.0.1", 3306, "S"), ("10.40.0.1", "203.0.113.9", 3306, "RA"),
+    ("203.0.113.9", "10.40.0.1", 3389, "S"),                                   # no answer: filtered
+    ("203.0.113.9", "10.40.0.1", 8080, "S"), ("10.40.0.1", "203.0.113.9", 8080, "RA"),
+    ("10.40.0.50", "10.40.0.1", 80, "S"), ("10.40.0.1", "10.40.0.50", 80, "SA"),  # a normal visitor
+]
+probes = defaultdict(set)
+answers = {}
+for src, dst, port, flags in packets:
+    if flags == "S":
+        probes[src].add(port)
+    else:
+        answers[(dst, port)] = "open" if flags == "SA" else "closed"
+
+for src, ports in probes.items():
+    verdict = "PORT SCAN" if len(ports) >= 5 else "normal"
+    print(f"{src:<12} SYNs to {len(ports)} port(s) -> {verdict}")
+    if verdict == "PORT SCAN":
+        for p in sorted(ports):
+            print(f"    {p:<5} {answers.get((src, p), 'no reply (filtered)')}")
+
+# 203.0.113.9  SYNs to 7 port(s) -> PORT SCAN
+#     22    open
+#     23    closed
+#     80    open
+#     443   open
+#     3306  closed
+#     3389  no reply (filtered)
+#     8080  closed
+# 10.40.0.50   SYNs to 1 port(s) -> normal
+```
+
+</En>
+<Ur>
+
+```text
+from collections import defaultdict
+
+# (src, dst, dst_port, tcp flags) as you'd export them from Wireshark with a 'tcp.flags.syn == 1' filter
+packets = [
+    ("203.0.113.9", "10.40.0.1", 22, "S"), ("10.40.0.1", "203.0.113.9", 22, "SA"),
+    ("203.0.113.9", "10.40.0.1", 23, "S"), ("10.40.0.1", "203.0.113.9", 23, "RA"),
+    ("203.0.113.9", "10.40.0.1", 80, "S"), ("10.40.0.1", "203.0.113.9", 80, "SA"),
+    ("203.0.113.9", "10.40.0.1", 443, "S"), ("10.40.0.1", "203.0.113.9", 443, "SA"),
+    ("203.0.113.9", "10.40.0.1", 3306, "S"), ("10.40.0.1", "203.0.113.9", 3306, "RA"),
+    ("203.0.113.9", "10.40.0.1", 3389, "S"),                                   # no answer: filtered
+    ("203.0.113.9", "10.40.0.1", 8080, "S"), ("10.40.0.1", "203.0.113.9", 8080, "RA"),
+    ("10.40.0.50", "10.40.0.1", 80, "S"), ("10.40.0.1", "10.40.0.50", 80, "SA"),  # a normal visitor
+]
+probes = defaultdict(set)
+answers = {}
+for src, dst, port, flags in packets:
+    if flags == "S":
+        probes[src].add(port)
+    else:
+        answers[(dst, port)] = "open" if flags == "SA" else "closed"
+
+for src, ports in probes.items():
+    verdict = "PORT SCAN" if len(ports) >= 5 else "normal"
+    print(f"{src:<12} SYNs to {len(ports)} port(s) -> {verdict}")
+    if verdict == "PORT SCAN":
+        for p in sorted(ports):
+            print(f"    {p:<5} {answers.get((src, p), 'no reply (filtered)')}")
+
+# 203.0.113.9  SYNs to 7 port(s) -> PORT SCAN
+#     22    open
+#     23    closed
+#     80    open
+#     443   open
+#     3306  closed
+#     3389  no reply (filtered)
+#     8080  closed
+# 10.40.0.50   SYNs to 1 port(s) -> normal
+```
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Top talkers and a hidden beacon">
+
+<Tr>
+<En>
+From a conversation export of one internal host (time, source, destination, bytes), list the top three destinations by bytes, then check each destination with five or more connections for **beacon-like** behaviour: nearly identical gaps between connections and identical sizes.
+</En>
+<Ur>
+Ek andaruni host ke conversation export (waqt, source, destination, bytes) se bytes ke hisaab se upar ki teen manzilen list karein, phir paanch ya zyada connections wali har manzil ko **beacon jaise** rawayye ke liye check karein: connections ke darmiyan taqreeban ek jaise waqfe aur ek jaise sizes.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from collections import Counter
+
+# A Wireshark "Conversations" style export: (seconds since start, internal host, external host, bytes)
+flows = []
+for i in range(12):
+    flows.append((i * 60 + 2, "10.0.3.17", "198.51.100.200", 412))    # every 60 s, same size
+for t, host, size in [(5, "142.250.0.10", 88000), (40, "151.101.1.69", 120500), (95, "142.250.0.10", 4300),
+                      (310, "13.107.42.14", 990000), (600, "151.101.1.69", 1500)]:
+    flows.append((t, "10.0.3.17", host, size))
+
+talkers = Counter()
+for _, _, dst, size in flows:
+    talkers[dst] += size
+print("top talkers by bytes:")
+for dst, b in talkers.most_common(3):
+    print(f"  {dst:<16} {b:>9,} bytes")
+
+by_dst = {}
+for t, _, dst, size in sorted(flows):
+    by_dst.setdefault(dst, []).append((t, size))
+print("beacon check (regular timing and size):")
+for dst, items in by_dst.items():
+    if len(items) < 5:
+        continue
+    gaps = [b[0] - a[0] for a, b in zip(items, items[1:])]
+    sizes = {s for _, s in items}
+    regular = max(gaps) - min(gaps) <= 2 and len(sizes) == 1
+    print(f"  {dst:<16} {len(items)} connections, gaps {min(gaps)}-{max(gaps)} s, sizes {sorted(sizes)} -> "
+          f"{'LIKELY BEACON' if regular else 'irregular'}")
+
+# top talkers by bytes:
+#   13.107.42.14       990,000 bytes
+#   151.101.1.69       122,000 bytes
+#   142.250.0.10        92,300 bytes
+# beacon check (regular timing and size):
+#   198.51.100.200   12 connections, gaps 60-60 s, sizes [412] -> LIKELY BEACON
+```
+
+The beacon sent the least data of all and wasn't a top talker, which is why volume alone misses command-and-control traffic. Regularity is the signal; real malware adds random jitter, so analysts look for low variance rather than identical gaps.
+
+</En>
+<Ur>
+
+```text
+from collections import Counter
+
+# A Wireshark "Conversations" style export: (seconds since start, internal host, external host, bytes)
+flows = []
+for i in range(12):
+    flows.append((i * 60 + 2, "10.0.3.17", "198.51.100.200", 412))    # every 60 s, same size
+for t, host, size in [(5, "142.250.0.10", 88000), (40, "151.101.1.69", 120500), (95, "142.250.0.10", 4300),
+                      (310, "13.107.42.14", 990000), (600, "151.101.1.69", 1500)]:
+    flows.append((t, "10.0.3.17", host, size))
+
+talkers = Counter()
+for _, _, dst, size in flows:
+    talkers[dst] += size
+print("top talkers by bytes:")
+for dst, b in talkers.most_common(3):
+    print(f"  {dst:<16} {b:>9,} bytes")
+
+by_dst = {}
+for t, _, dst, size in sorted(flows):
+    by_dst.setdefault(dst, []).append((t, size))
+print("beacon check (regular timing and size):")
+for dst, items in by_dst.items():
+    if len(items) < 5:
+        continue
+    gaps = [b[0] - a[0] for a, b in zip(items, items[1:])]
+    sizes = {s for _, s in items}
+    regular = max(gaps) - min(gaps) <= 2 and len(sizes) == 1
+    print(f"  {dst:<16} {len(items)} connections, gaps {min(gaps)}-{max(gaps)} s, sizes {sorted(sizes)} -> "
+          f"{'LIKELY BEACON' if regular else 'irregular'}")
+
+# top talkers by bytes:
+#   13.107.42.14       990,000 bytes
+#   151.101.1.69       122,000 bytes
+#   142.250.0.10        92,300 bytes
+# beacon check (regular timing and size):
+#   198.51.100.200   12 connections, gaps 60-60 s, sizes [412] -> LIKELY BEACON
+```
+
+Beacon ne sab se kam data bheja aur top talker nahi tha, isi liye sirf hajm command-and-control traffic chhor deta. Baqaidgi ishara hai; asal malware random jitter jorta, isliye analysts bilkul ek jaise waqfon ke bajaye kam farq dhoondte hain.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What is the difference between a capture filter and a display filter?">
+<Option>They are the same thing</Option>
+<Option correct>A capture filter limits what is recorded; a display filter limits what you see in a capture</Option>
+<Option>Display filters only work in tcpdump</Option>
+<Explanation>Capture filters use BPF; display filters use Wireshark field syntax.</Explanation>
+</Question>
+<Question q="A SYN gets an RST back. What does that usually mean?">
+<Option>The port is open</Option>
+<Option correct>The port is closed</Option>
+<Option>The packet was encrypted</Option>
+<Explanation>Open ports answer SYN/ACK; filtered ports often don't answer.</Explanation>
+</Question>
+<Question q="Over HTTPS, what can a passive observer still see?">
+<Option>The password</Option>
+<Option>The page content</Option>
+<Option correct>IP addresses, timing, sizes and usually the server name (SNI)</Option>
+<Explanation>TLS hides content, not all metadata.</Explanation>
+</Question>
+<Question q="Which display filter shows only HTTP errors?">
+<Option correct>http.response.code &gt;= 400</Option>
+<Option>tcp port 400</Option>
+<Option>http.error</Option>
+<Explanation>Display filters compare named protocol fields.</Explanation>
+</Question>
+<Question q="Why can a malware beacon hide from a top-talkers view?">
+<Option>It uses UDP</Option>
+<Option correct>It sends small amounts regularly, so it ranks low by volume</Option>
+<Option>It is always encrypted</Option>
+<Explanation>Regular timing, not volume, gives it away.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Capture with tcpdump or Wireshark; analyse with Wireshark or tshark.
+- Capture filters (BPF) limit recording; display filters (fields) limit viewing.
+- Read handshakes, flags, status codes and streams to explain what really happened.
+- Plain HTTP exposes content to anyone on the path; TLS hides content but not metadata.
+- Look for scans, beacons and odd destinations; treat captures as sensitive data.
+
+</En>
+<Ur>
+
+- tcpdump ya Wireshark se capture karein; Wireshark ya tshark se analysis karein.
+- Capture filters (BPF) recording mehdood karte; display filters (fields) dekhna mehdood karte.
+- Asal me kya hua samjhane ke liye handshakes, flags, status codes aur streams parhein.
+- Saada HTTP content raaste ke har shakhs ke saamne kholta; TLS content chhupata lekin metadata nahi.
+- Scans, beacons aur ajeeb manzilen dekhein; captures ko hassas data samjhein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about packet analysis">
+
+**Statistics menus.** Wireshark's Conversations, Endpoints, Protocol Hierarchy and IO Graphs summarise large captures before you dig into single packets.
+
+**Decrypting your own TLS.** Browsers and curl write session keys to the file in `SSLKEYLOGFILE`; give that file to Wireshark and it decrypts the matching capture. Only for your own test traffic.
+
+**Exporting objects.** File, Export Objects, HTTP saves files transferred in a capture, useful for recovering a downloaded malware sample in an investigation (handle it safely).
+
+**Ring buffers.** `tcpdump -C 100 -W 10` keeps the last ten 100 MB files, so a sensor can always hold recent traffic without filling the disk.
+
+**Beyond Wireshark.** Zeek turns traffic into connection, DNS, HTTP and TLS logs; Arkime (formerly Moloch) indexes full packet capture for search across weeks.
+
+</DeepDive>
+
+<DeepDive title="Real world: the capture that settled the argument">
+
+Users reported that an internal payroll app "randomly logged them out". The app team blamed the network; the network team blamed the app. An analyst captured traffic at the load balancer during a failure.
+
+The capture showed the load balancer sending a TCP RST to the client exactly 60 seconds into long report downloads: an idle timeout set too low on a new appliance. It also showed something nobody expected: the payroll app's health checks were plain HTTP and included an API key in the URL.
+
+The fixes:
+
+1. The idle timeout raised and keep-alives enabled for long downloads.
+2. Health checks moved to HTTPS, the exposed key rotated.
+3. Captures at the load balancer added to the standard troubleshooting runbook.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Encrypt everything in transit**; check with a capture that nothing sensitive goes out in clear text.
+- **Minimise metadata leaks** where it matters: encrypted DNS, and Encrypted Client Hello where supported.
+- **Keep capture capability ready** at key points (internet edge, data centre core) for incidents.
+- **Protect pcaps**: access controls, retention limits and redaction before sharing.
+- **Combine views**: packets, flow logs and endpoint data together tell the full story.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What's the difference between a capture filter and a display filter in Wireshark?">
+A capture filter uses BPF syntax and decides which packets are recorded at all, reducing file size. A display filter uses Wireshark's field-based syntax and hides or shows packets from an existing capture without discarding them.
+</QA>
+
+<QA q="How would you identify a port scan in a packet capture?">
+Look for one source sending SYNs to many destination ports or hosts in a short time, followed by many RSTs from closed ports, SYN/ACKs from open ones and silence from filtered ones. Statistics such as Conversations or Endpoints make the pattern obvious.
+</QA>
+
+<QA q="What can you see in TLS traffic without decrypting it?">
+IP addresses and ports, timing and sizes, the TLS version and cipher negotiation, the certificate in older TLS versions, and usually the server name in the ClientHello. The application data itself is encrypted.
+</QA>
+
+<QA q="How do you follow a conversation in Wireshark?">
+Select a packet and use Follow, TCP Stream (or UDP, HTTP, TLS), which reassembles the payload of both directions in order. In tshark, use the follow statistic with the stream index.
+</QA>
+
+<QA q="What signs of malware might you see in network traffic?">
+Regular beacons to an unusual external host, DNS queries for random-looking or newly registered domains, connections on unusual ports, large uploads at odd hours, and traffic to known-bad addresses from threat intelligence.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Packet analysis">Inspecting network traffic packet by packet.</Term>
+  <Term name="Wireshark">Graphical packet analyser.</Term>
+  <Term name="tshark">Command-line version of Wireshark.</Term>
+  <Term name="tcpdump">Command-line packet capture tool.</Term>
+  <Term name="pcap">Standard packet capture file format.</Term>
+  <Term name="Capture filter">BPF filter applied during capture.</Term>
+  <Term name="Display filter">Field-based filter on a capture.</Term>
+  <Term name="Dissector">Decoder for a protocol.</Term>
+  <Term name="Follow TCP Stream">Reassembling one conversation.</Term>
+  <Term name="Three-way handshake">SYN, SYN/ACK, ACK setup.</Term>
+  <Term name="RST">TCP reset aborting a connection.</Term>
+  <Term name="SNI">Server name in the TLS ClientHello.</Term>
+  <Term name="Beacon">Regular callback to a controller.</Term>
+  <Term name="Snaplen">Bytes captured per packet.</Term>
+  <Term name="Span port">Switch port mirroring traffic.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Capture your own browser's DNS queries for one minute and list the domains.
+2. Open a capture in Wireshark and use Statistics, Conversations to find the busiest pair.
+3. Use `SSLKEYLOGFILE` with curl to decrypt your own HTTPS test request in Wireshark.
+4. Write a tshark command that lists every TLS server name seen in a capture.
+5. Capture a failing connection to a closed port and identify the RST.
+
+</DeepDive>
+
+Next: **Scanning with Nmap**: discovering hosts, ports and services on purpose, with permission.
