@@ -1,0 +1,872 @@
+---
+title: "Business Logic Flaws"
+summary: "Business logic flaws are bugs where every request is well-formed and passes validation, yet the application does something its owners never intended: a negative quantity that lowers the bill, a coupon applied three times, an order shipped without payment, or a gift card spent ten times at once. Scanners can't find them because they don't know the rules; you find them by understanding the workflow and asking what happens when a user does things in the wrong order, too many times or at the same time. Learn from zero the common families (numeric abuse, workflow bypass, limit abuse, race conditions, trust in client data) and how to test and fix them. Then compare a weak and a strict shop on negative quantities, coupon stacking, confirming without payment and editing the cart after paying, and run ten simultaneous redemptions of a $50 gift card against a check-then-act design and an atomic SQL update. Includes a state machine for order workflows and detecting referral abuse. Verified with FastAPI, SQLite and Python 3.13."
+level: intermediate
+minutes: 35
+prerequisites: ["Authentication and Session Attacks", "Transactions and ACID"]
+tags: ["security", "web security", "business logic", "race conditions", "OWASP"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Most vulnerabilities break a technical rule: unescaped input, a missing check on a token. **Business logic flaws** break a **business** rule instead. Every request is valid HTTP with correctly typed values, but the sequence or the numbers make no sense for the business, and the application doesn't notice. Typical families: **numeric abuse** (negative or zero quantities, huge values, rounding tricks, currency mix-ups), **limit abuse** (a "once per customer" coupon applied again and again, a free trial restarted with a new email, a referral bonus farmed with fake accounts), **workflow bypass** (calling the "confirm order" step without the "pay" step, or changing the cart after payment), **trusting client data** (prices, discounts or roles sent from the browser), and **race conditions** (ten requests at the same moment all pass a "has enough balance" check before any of them updates it). Automated scanners rarely find these, because nothing looks malformed; testers find them by **learning the intended workflow** and then asking: what if I skip a step, repeat a step, change a value between steps, use a value out of range, or do it twenty times in parallel? Fixes live on the server: enforce **ranges and invariants** (totals can't go below zero), model workflows as **state machines** that allow only valid transitions, keep **limits** in the database per customer, recompute everything that matters from server data, and make check-and-update operations **atomic** (a single SQL statement, a transaction with the right locking, or a unique constraint).
+</En>
+<Ur>
+Zyada tar vulnerabilities koi technical qaida torti hain: be-escape input, token par ghayab check. **Business logic flaws** is ke bajaye **business** ka qaida torti hain. Har request durust HTTP hai sahi qism ki values ke saath, lekin silsila ya numbers business ke liye be-maani hain, aur application ko pata nahi chalta. Aam qismen: **numeric abuse** (manfi ya sifar miqdar, bari values, rounding ki chaalein, currency ki uljhan), **limit abuse** ("har customer ek dafa" wala coupon baar baar lagana, nayi email se free trial dobara shuru karna, jaali accounts se referral bonus kamana), **workflow bypass** ("pay" qadam ke baghair "confirm order" bulana, ya payment ke baad cart badalna), **client data par bharosa** (browser se bheji qeematen, discounts ya roles), aur **race conditions** (ek hi lamhe me das requests sab "kaafi balance hai" check paas kar lein is se pehle ke koi update kare). Automated scanners inhe kam hi dhoondte, kyunke kuch bhi ghalat shakal ka nahi lagta; testers inhe **mutawaqqa workflow seekh kar** aur phir pooch kar dhoondte: agar main qadam chhor doon, qadam dohraun, qadmon ke darmiyan value badal doon, hadd se bahar value doon, ya ise bees dafa ek saath karoon to? Hal server par hain: **hudood aur invariants** nafiz karein (total sifar se neeche nahi ja sakta), workflows ko **state machines** ki tarah banayen jo sirf durust tabdeeliyan karne dein, **limits** database me har customer ke hisaab se rakhein, jo ahem ho woh server data se dobara hisaab karein, aur check-aur-update kaam **atomic** banayen (ek SQL statement, munasib locking wali transaction, ya unique constraint).
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Family | Example | Server-side fix |
+| --- | --- | --- |
+| **Numeric abuse** | qty = -2 lowers the bill | validate ranges, invariants (total never below 0) |
+| **Limit abuse** | coupon applied 3 times | record usage per customer in the database, unique constraints |
+| **Workflow bypass** | confirm without paying | state machine; each step checks the current state |
+| **Changing data between steps** | add items after payment | lock or re-check the cart against the payment |
+| **Trusting the client** | price or discount from the browser | recompute from server data |
+| **Race condition** | 10 parallel redemptions of one card | atomic update, transactions with locks, idempotency keys |
+| **Feature misuse** | referral bonus farming | fraud signals: shared devices, cards, addresses |
+
+</En>
+<Ur>
+
+| Qism | Misaal | Server side hal |
+| --- | --- | --- |
+| **Numeric abuse** | qty = -2 bill kam karta | hudood validate, invariants (total kabhi 0 se neeche nahi) |
+| **Limit abuse** | coupon 3 dafa laga | database me har customer ka istemal record, unique constraints |
+| **Workflow bypass** | bina payment confirm | state machine; har qadam maujooda halat check kare |
+| **Qadmon ke darmiyan data badalna** | payment ke baad items jorna | cart ko payment ke muqable lock ya dobara check |
+| **Client par bharosa** | browser se qeemat ya discount | server data se dobara hisaab |
+| **Race condition** | ek card ki 10 mutawazi redemptions | atomic update, locks wali transactions, idempotency keys |
+| **Feature ka ghalat istemal** | referral bonus farming | fraud ishare: mushtarka devices, cards, addresses |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- These flaws cost money directly: free goods, unlimited discounts, double refunds.
+- Scanners and WAFs can't see them because every request looks legitimate.
+- They often survive for years, because tests check the happy path, not abuse of the rules.
+
+</En>
+<Ur>
+
+- Ye kamzoriyan seedha paisa khati hain: muft saman, be-had discounts, dohre refunds.
+- Scanners aur WAFs inhe nahi dekh sakte kyunke har request jaiz lagti hai.
+- Ye aksar saalon bachi rehti, kyunke tests seedha raasta check karte, qawaid ka ghalat istemal nahi.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Feature | Questions to test |
+| --- | --- |
+| Cart and checkout | negative, zero, huge, fractional quantities? price from client? change after paying? |
+| Coupons and gift cards | reuse, stacking, applying after the minimum is no longer met, parallel redemption? |
+| Multi-step flows | skip a step, repeat a step, go back and change a value? |
+| Limits and quotas | bypass with new accounts, other IDs, or parallel requests? |
+| Refunds and transfers | refund twice, refund more than paid, transfer to yourself? |
+| Rewards and referrals | self-referral, many accounts from one device or card? |
+
+</En>
+<Ur>
+
+| Feature | Test karne ke sawal |
+| --- | --- |
+| Cart aur checkout | manfi, sifar, bari, kasri miqdar? client se qeemat? payment ke baad tabdeeli? |
+| Coupons aur gift cards | dobara istemal, jorna, kam se kam hadd khatam hone ke baad lagana, mutawazi redemption? |
+| Kai qadam wale flows | qadam chhorna, dohrana, wapas ja kar value badalna? |
+| Limits aur quotas | naye accounts, doosri IDs ya mutawazi requests se bypass? |
+| Refunds aur transfers | do dafa refund, payment se zyada refund, khud ko transfer? |
+| Rewards aur referrals | khud referral, ek device ya card se bohat se accounts? |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+-- atomic: the check and the change happen together, so parallel requests can't both pass
+UPDATE cards SET balance = balance - :amount
+ WHERE code = :code AND balance >= :amount;      -- rowcount 1 = success, 0 = not enough
+
+-- one coupon per customer, enforced by the database
+CREATE UNIQUE INDEX one_use ON coupon_uses(customer_id, coupon_code);
+
+-- workflow: only allowed transitions
+created -pay-> paid -ship-> shipped -deliver-> delivered ; refund only from paid or delivered, once
+```
+
+</En>
+<Ur>
+
+```text
+-- atomic: the check and the change happen together, so parallel requests can't both pass
+UPDATE cards SET balance = balance - :amount
+ WHERE code = :code AND balance >= :amount;      -- rowcount 1 = success, 0 = not enough
+
+-- one coupon per customer, enforced by the database
+CREATE UNIQUE INDEX one_use ON coupon_uses(customer_id, coupon_code);
+
+-- workflow: only allowed transitions
+created -pay-> paid -ship-> shipped -deliver-> delivered ; refund only from paid or delivered, once
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a supermarket checkout with a careless cashier**.
+
+- A customer hands over a voucher for "$10 off, one per customer", and the cashier accepts the **same voucher three times** because each scan looks fine on its own.
+- The customer says "take two bags of crisps **off** my bill" and the till subtracts them, though they never bought any (**negative quantity**).
+- They walk to the "collect your goods" desk **without stopping at the till**, and the desk hands the bags over because nobody checks the receipt (**workflow bypass**).
+- Ten friends each hand the same gift card to ten cashiers at the same second; every cashier checks the balance, sees $50, and accepts it before any of them deducts it (**race condition**).
+- Every single action looks normal. Only someone who knows the shop's rules sees the problem.
+
+</En>
+<Ur>
+
+**La-parwah cashier wala supermarket checkout** socheyn.
+
+- Customer "$10 kam, har customer ek" wala voucher deta, aur cashier **wahi voucher teen dafa** qubool karta kyunke har scan akele me theek lagta.
+- Customer kehta "mere bill se chips ke do packet **kam** kar do" aur till unhe minus kar deta, halanke us ne kabhi kharide hi nahi (**manfi miqdar**).
+- Woh **till par ruke baghair** "saman lo" desk tak jata, aur desk thaile de deta kyunke koi raseed check nahi karta (**workflow bypass**).
+- Das dost ek hi second me das cashiers ko ek hi gift card dete; har cashier balance check karta, $50 dekhta, aur kisi ke katne se pehle qubool kar leta (**race condition**).
+- Har akela kaam aam lagta. Sirf dukaan ke qawaid jaanne wala masla dekhta.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Business logic flaw** | Valid requests that break business rules | coupon reuse |
+| **Invariant** | Rule that must always hold | total is never negative |
+| **Workflow bypass** | Skipping or reordering steps | confirm before pay |
+| **State machine** | Allowed states and transitions | created to paid to shipped |
+| **Race condition** | Outcome depends on timing of parallel actions | double spend |
+| **Check-then-act** | Read, decide, then write in separate steps | balance check then update |
+| **Atomic operation** | Check and change happen as one | conditional UPDATE |
+| **TOCTOU** | Time of check to time of use gap | state changes after the check |
+| **Idempotency key** | ID that makes a repeated request run once | payment retries |
+| **Limit abuse** | Repeating something meant to be limited | free trial farming |
+| **Mass assignment** | Client sets fields it shouldn't | `"discount": 100` |
+| **Fraud signals** | Shared device, card, address across accounts | referral rings |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Business logic flaw** | Business qawaid torne wali jaiz requests | coupon dobara |
+| **Invariant** | Qaida jo hamesha sach rahe | total kabhi manfi nahi |
+| **Workflow bypass** | Qadam chhorna ya tarteeb badalna | pay se pehle confirm |
+| **State machine** | Ijazat wali halatein aur tabdeeliyan | created se paid se shipped |
+| **Race condition** | Natija mutawazi kaamon ki timing par munhasir | double spend |
+| **Check-then-act** | Alag qadmon me parhna, faisla, phir likhna | balance check phir update |
+| **Atomic operation** | Check aur tabdeeli ek saath | shart wala UPDATE |
+| **TOCTOU** | Check aur istemal ke waqt ka khala | check ke baad halat badalna |
+| **Idempotency key** | Dohrayi request ko ek dafa chalane wali ID | payment retries |
+| **Limit abuse** | Mehdood cheez ko dohrana | free trial farming |
+| **Mass assignment** | Client woh fields set kare jo nahi karne chahiye | `"discount": 100` |
+| **Fraud signals** | Accounts me mushtarka device, card, address | referral rings |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Weak and strict checkout rules">
+
+<Tr>
+<En>
+`shop_logic.py` runs the same shop in two modes. The **weak** mode accepts any integer quantity, applies a coupon every time it's sent, ships on confirm whether or not the order was paid, and doesn't notice the cart changing after payment. The **strict** mode limits quantities to 1 to 10, allows one coupon per customer only above the $40 minimum, refuses to confirm unpaid orders, and refuses if the cart total no longer matches what was paid. `test_logic.py` sends the same five sequences of valid requests to both.
+</En>
+<Ur>
+`shop_logic.py` ek hi shop do modes me chalati hai. **Weak** mode koi bhi integer miqdar qubool karta, coupon har dafa bhejne par lagata, confirm par ship karta chahe order paid ho ya nahi, aur payment ke baad cart badalna nahi pakarta. **Strict** mode miqdar 1 se 10 tak mehdood karta, $40 ki kam se kam hadd se upar sirf har customer ek coupon deta, unpaid orders confirm karne se inkar karta, aur inkar karta agar cart total ab payment se na mile. `test_logic.py` dono ko jaiz requests ke wahi paanch silsile bhejti hai.
+</Ur>
+</Tr>
+
+```bash
+export UV_EXCLUDE_NEWER=2025-06-01T00:00:00Z
+uv venv -q --python 3.13 .venv && uv pip install -q --python .venv "fastapi==0.115.12" "httpx==0.28.1"
+cat > shop_logic.py <<'EOF'
+# Every request below is "valid" HTTP; the bugs are in the business rules
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+app = FastAPI()
+PRICES = {"keyboard": 50.0, "mouse": 20.0}
+COUPONS = {"WELCOME10": 10.0}                  # $10 off, meant once per customer, orders over $40
+carts, orders, used_coupons = {}, {}, set()
+
+class Item(BaseModel):
+    product: str
+    qty: int                                     # weak: any integer
+
+class StrictItem(BaseModel):
+    product: str
+    qty: int = Field(ge=1, le=10)
+
+def total(cart):
+    return sum(PRICES[i.product] * i.qty for i in cart["items"]) - cart["discount"]
+
+@app.post("/{mode}/cart/{cid}/items")
+def add(mode: str, cid: str, item: dict):
+    try:
+        it = StrictItem(**item) if mode == "strict" else Item(**item)
+    except ValueError:
+        raise HTTPException(422, "quantity must be 1-10")
+    carts.setdefault(cid, {"items": [], "discount": 0.0, "coupons": []})["items"].append(it)
+    return {"total": total(carts[cid])}
+
+@app.post("/{mode}/cart/{cid}/coupon/{code}")
+def coupon(mode: str, cid: str, code: str):
+    cart = carts[cid]
+    if mode == "strict":
+        if cart["coupons"] or (cid, code) in used_coupons:
+            raise HTTPException(400, "one coupon per customer")
+        if total(cart) < 40:
+            raise HTTPException(400, "order minimum not met")
+        used_coupons.add((cid, code))
+    cart["coupons"].append(code); cart["discount"] += COUPONS[code]
+    return {"total": total(cart)}
+
+@app.post("/{mode}/cart/{cid}/pay")
+def pay(mode: str, cid: str):
+    orders[cid] = {"paid": True, "amount": total(carts[cid])}
+    return orders[cid]
+
+@app.post("/{mode}/cart/{cid}/confirm")
+def confirm(mode: str, cid: str):
+    if mode == "strict" and not orders.get(cid, {}).get("paid"):
+        raise HTTPException(409, "pay first")
+    if mode == "strict" and total(carts[cid]) != orders[cid]["amount"]:
+        raise HTTPException(409, "cart changed after payment")
+    return {"status": "shipped", "items": [f"{i.qty} x {i.product}" for i in carts[cid]["items"]]}
+EOF
+cat > test_logic.py <<'EOF'
+from fastapi.testclient import TestClient
+from shop_logic import app
+c = TestClient(app)
+def go(mode):
+    print(f"--- {mode}")
+    r = c.post(f"/{mode}/cart/A/items", json={"product": "keyboard", "qty": 1}); print("  keyboard:", r.json())
+    r = c.post(f"/{mode}/cart/A/items", json={"product": "mouse", "qty": -2}); print("  mouse qty -2:", r.status_code, r.json())
+    for _ in range(3):
+        r = c.post(f"/{mode}/cart/A/coupon/WELCOME10")
+    print("  coupon applied 3 times ->", r.status_code, r.json())
+    r = c.post(f"/{mode}/cart/B/items", json={"product": "keyboard", "qty": 1})
+    r = c.post(f"/{mode}/cart/B/confirm"); print("  confirm without paying:", r.status_code, r.json())
+    c.post(f"/{mode}/cart/C/items", json={"product": "mouse", "qty": 1}); c.post(f"/{mode}/cart/C/pay")
+    c.post(f"/{mode}/cart/C/items", json={"product": "keyboard", "qty": 5})
+    r = c.post(f"/{mode}/cart/C/confirm"); print("  add items after paying, then confirm:", r.status_code, r.json())
+    for k in ("A", "B", "C"):
+        from shop_logic import carts, orders
+        carts.pop(k, None); orders.pop(k, None)
+go("weak"); go("strict")
+EOF
+.venv/bin/python test_logic.py
+```
+
+```text output
+--- weak
+  keyboard: {'total': 50.0}
+  mouse qty -2: 200 {'total': 10.0}
+  coupon applied 3 times -> 200 {'total': -20.0}
+  confirm without paying: 200 {'status': 'shipped', 'items': ['1 x keyboard']}
+  add items after paying, then confirm: 200 {'status': 'shipped', 'items': ['1 x mouse', '5 x keyboard']}
+--- strict
+  keyboard: {'total': 50.0}
+  mouse qty -2: 422 {'detail': 'quantity must be 1-10'}
+  coupon applied 3 times -> 400 {'detail': 'one coupon per customer'}
+  confirm without paying: 409 {'detail': 'pay first'}
+  add items after paying, then confirm: 409 {'detail': 'cart changed after payment'}
+```
+
+<Happened>
+<Tr>
+<En>
+
+- **Negative quantity**: the weak shop accepted `qty: -2` for the mouse and dropped the bill from $50 to **$10**. The value was a valid integer, so type validation alone didn't help; the rule "quantity is at least 1" did.
+- **Coupon stacking**: applied three times, the weak shop's total went to **-$20**, meaning the shop owed the customer money. The strict shop accepted the first coupon and refused the rest. In a real system that rule lives in the database (a unique constraint on customer and coupon) so parallel requests can't sneak past it.
+- **Workflow bypass**: the weak shop shipped an order that was **never paid**, because "confirm" didn't check the state left by "pay". The strict shop answered **409 pay first**.
+- **Changing data between steps**: after paying for a $20 mouse, five keyboards were added and the weak shop shipped them all. The strict shop compared the cart with the payment and refused.
+- None of these requests would trip a WAF or a scanner: they're normal JSON calls. Testing business logic means knowing what the shop is supposed to allow.
+
+</En>
+<Ur>
+
+- **Manfi miqdar**: weak shop ne mouse ke liye `qty: -2` qubool kiya aur bill $50 se **$10** par gira diya. Value durust integer thi, isliye sirf qism ki validation ne madad nahi ki; "miqdar kam az kam 1" ke qaide ne ki.
+- **Coupon jorna**: teen dafa lagane par weak shop ka total **-$20** ho gaya, yani shop customer ka qarzdar. Strict shop ne pehla coupon qubool kiya aur baqi radd kiye. Asal system me ye qaida database me rehta (customer aur coupon par unique constraint) taa ke mutawazi requests is se bach na sakein.
+- **Workflow bypass**: weak shop ne aisa order ship kiya jo **kabhi pay nahi hua**, kyunke "confirm" ne "pay" ki chhori halat check nahi ki. Strict shop ne **409 pay first** jawab diya.
+- **Qadmon ke darmiyan data badalna**: $20 ke mouse ki payment ke baad paanch keyboards jore gaye aur weak shop ne sab ship kar diye. Strict shop ne cart ko payment se milaya aur inkar kiya.
+- In me se koi request WAF ya scanner ko nahi chherti: ye aam JSON calls hain. Business logic test karna matlab ye jaanna ke shop ko kya ijazat deni chahiye.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="A race condition on a gift card">
+
+<Tr>
+<En>
+`race.py` stores a $50 gift card in SQLite and fires **ten redemptions of $50 at exactly the same moment** using threads and a barrier. The first design reads the balance, waits a few milliseconds (standing in for any real-world delay), and then writes the new balance: **check, then act**. The second design does the check and the change in **one SQL statement**: `UPDATE ... SET balance = balance - ? WHERE ... AND balance >= ?`, and counts it as a success only if a row was updated.
+</En>
+<Ur>
+`race.py` SQLite me $50 ka gift card rakhti aur threads aur barrier se **bilkul ek hi lamhe me $50 ki das redemptions** chalati hai. Pehla design balance parhta, chand milliseconds intezar karta (asal duniya ki kisi bhi der ka qaim maqam), aur phir naya balance likhta: **check, phir act**. Doosra design check aur tabdeeli **ek SQL statement** me karta: `UPDATE ... SET balance = balance - ? WHERE ... AND balance >= ?`, aur kamyabi sirf tab ginta jab koi row update ho.
+</Ur>
+</Tr>
+
+```bash
+cat > race.py <<'EOF'
+# A $50 gift card, redeemed by 10 requests that arrive at the same moment.
+import sqlite3, threading, time
+
+def setup():
+    db = sqlite3.connect("cards.db", check_same_thread=False, isolation_level=None)
+    db.execute("DROP TABLE IF EXISTS cards"); db.execute("CREATE TABLE cards (code TEXT PRIMARY KEY, balance REAL)")
+    db.execute("INSERT INTO cards VALUES ('GIFT-7F3A', 50.0)")
+    return db
+
+def redeem_check_then_act(amount):          # read, decide, then write: two separate steps
+    db = sqlite3.connect("cards.db", isolation_level=None)
+    balance = db.execute("SELECT balance FROM cards WHERE code='GIFT-7F3A'").fetchone()[0]
+    time.sleep(0.05)                        # any delay between check and update (network, other queries)
+    if balance >= amount:
+        db.execute("UPDATE cards SET balance = ? WHERE code='GIFT-7F3A'", (balance - amount,))
+        return True
+    return False
+
+def redeem_atomic(amount):                  # check and update in ONE statement the database runs atomically
+    db = sqlite3.connect("cards.db", isolation_level=None, timeout=5)
+    cur = db.execute("UPDATE cards SET balance = balance - ? WHERE code='GIFT-7F3A' AND balance >= ?", (amount, amount))
+    return cur.rowcount == 1
+
+def attack(fn):
+    db = setup()
+    results, start = [], threading.Barrier(10)
+    def worker():
+        start.wait()                        # all 10 requests fire together
+        results.append(fn(50.0))
+    threads = [threading.Thread(target=worker) for _ in range(10)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    final = db.execute("SELECT balance FROM cards").fetchone()[0]
+    print(f"{fn.__name__:<22} successful redemptions: {sum(results):>2} of 10 | goods handed out: ${50 * sum(results):.0f} | card balance: {final}")
+
+attack(redeem_check_then_act)
+attack(redeem_atomic)
+EOF
+python3 race.py
+```
+
+```text output
+redeem_check_then_act  successful redemptions: 10 of 10 | goods handed out: $500 | card balance: 0.0
+redeem_atomic          successful redemptions:  1 of 10 | goods handed out: $50 | card balance: 0.0
+```
+
+<Happened>
+<Tr>
+<En>
+
+- With **check-then-act**, all ten requests read a balance of $50 before any of them wrote, so all ten passed the check: **$500 of goods** for a $50 card, and the final balance still looked like a normal 0. Nothing in the database reveals the overspend; only the order history would.
+- The **atomic** update let exactly **one** redemption succeed. The database applies each `UPDATE` as a single step, so the second request sees the new balance and its `WHERE balance >= 50` matches nothing.
+- The delay made the window obvious, but real requests have delays too: network calls, other queries, a payment provider. Attackers send many requests in the same instant (for example over one HTTP/2 connection) to hit the window reliably.
+- Other fixes for the same pattern: transactions with `SELECT ... FOR UPDATE` row locks, unique constraints (one redemption row per card), and **idempotency keys** so a retried payment runs only once.
+
+</En>
+<Ur>
+
+- **Check-then-act** ke saath, tamam das requests ne kisi ke likhne se pehle $50 ka balance parha, isliye tamam das check paas kar gayin: $50 ke card par **$500 ka saman**, aur aakhri balance phir bhi aam 0 laga. Database me kuch zyada kharch nahi dikhata; sirf order history dikhati.
+- **Atomic** update ne bilkul **ek** redemption kamyab hone di. Database har `UPDATE` ek qadam me lagata, isliye doosri request naya balance dekhti aur us ka `WHERE balance >= 50` kuch nahi milata.
+- Der ne khirki ko wazeh kiya, lekin asal requests me bhi der hoti: network calls, doosri queries, payment provider. Hamla awar khirki ko qabil-e-bharosa tor par pakarne ke liye ek hi lamhe me bohat si requests bhejte (maslan ek HTTP/2 connection par).
+- Isi namoone ke doosre hal: `SELECT ... FOR UPDATE` row locks wali transactions, unique constraints (har card ki ek redemption row), aur **idempotency keys** taa ke dobara ki gayi payment sirf ek dafa chale.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Validating types, not business rules">
+
+```text
+class Item(BaseModel):
+    qty: int                      # -2 is a valid int
+total = sum(price * qty) - discount   # can go negative
+```
+
+</Bad>
+<Good title="Ranges, invariants and server-side totals">
+
+```text
+class Item(BaseModel):
+    qty: int = Field(ge=1, le=10)
+total = max(0, recompute_from_db(cart))  # and reject the order if a rule fails
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Each step trusts the previous one happened">
+
+```text
+POST /checkout/confirm   -> ship(cart)     # assumes /pay was called
+```
+
+</Bad>
+<Good title="Each step checks the state">
+
+```text
+POST /checkout/confirm   -> require order.state == "paid" and order.amount == cart_total(cart)
+                            then order.state = "confirmed"   (in one transaction)
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Limits stored only in the session** or browser, where they can be reset by logging out or clearing cookies.
+- **Testing only the happy path**: add tests for each "what if I..." question.
+- **Ignoring concurrency**: anything involving money, stock or quotas needs atomic updates.
+- **Refund logic that doesn't track what was already refunded.**
+- **Treating fraud as someone else's problem**: abuse of features is a security issue too.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Limits sirf session** ya browser me rakhna, jahan logout ya cookies saaf kar ke reset ho sakti.
+- **Sirf seedha raasta test karna**: har "agar main..." sawal ke tests jorein.
+- **Concurrency nazar andaaz karna**: paise, stock ya quotas wali har cheez ko atomic updates chahiyen.
+- **Refund logic jo pehle se refund hua hisaab na rakhe.**
+- **Fraud ko kisi aur ka masla samajhna**: features ka ghalat istemal bhi security masla hai.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Enforce an order workflow with a state machine">
+
+<Tr>
+<En>
+Define the allowed transitions of an order (created, paid, shipped, delivered, refunded, cancelled) as a table, apply a list of actions to a new order, and reject any action that isn't allowed in the current state. Test a normal order, shipping without paying, refunding twice and cancelling after shipping.
+</En>
+<Ur>
+Order ki ijazat wali tabdeeliyan (created, paid, shipped, delivered, refunded, cancelled) table ki shakal me define karein, naye order par actions ki list lagayen, aur har woh action radd karein jo maujooda halat me jaiz na ho. Aam order, bina payment shipping, do dafa refund aur shipping ke baad cancel test karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+ALLOWED = {  # state -> actions allowed from it, and the state they lead to
+    "created":   {"pay": "paid", "cancel": "cancelled"},
+    "paid":      {"ship": "shipped", "refund": "refunded"},
+    "shipped":   {"deliver": "delivered"},
+    "delivered": {"refund": "refunded"},
+    "refunded":  {},
+    "cancelled": {},
+}
+
+def apply(events):
+    state, log = "created", []
+    for action in events:
+        nxt = ALLOWED[state].get(action)
+        if nxt is None:
+            log.append(f"REJECT {action:<8} in state {state}")
+        else:
+            log.append(f"ok     {action:<8} {state} -> {nxt}")
+            state = nxt
+    return log
+
+scenarios = {
+    "normal order":           ["pay", "ship", "deliver"],
+    "ship without paying":    ["ship", "deliver"],
+    "refund twice":           ["pay", "refund", "refund"],
+    "cancel after shipping":  ["pay", "ship", "cancel"],
+}
+for name, events in scenarios.items():
+    print(name)
+    for line in apply(events):
+        print("  " + line)
+
+# normal order
+#   ok     pay      created -> paid
+#   ok     ship     paid -> shipped
+#   ok     deliver  shipped -> delivered
+# ship without paying
+#   REJECT ship     in state created
+#   REJECT deliver  in state created
+# refund twice
+#   ok     pay      created -> paid
+#   ok     refund   paid -> refunded
+#   REJECT refund   in state refunded
+# cancel after shipping
+#   ok     pay      created -> paid
+#   ok     ship     paid -> shipped
+#   REJECT cancel   in state shipped
+```
+
+Store the state in the database and change it in the same transaction as the action, so two parallel "refund" requests can't both see "paid".
+
+</En>
+<Ur>
+
+```text
+ALLOWED = {  # state -> actions allowed from it, and the state they lead to
+    "created":   {"pay": "paid", "cancel": "cancelled"},
+    "paid":      {"ship": "shipped", "refund": "refunded"},
+    "shipped":   {"deliver": "delivered"},
+    "delivered": {"refund": "refunded"},
+    "refunded":  {},
+    "cancelled": {},
+}
+
+def apply(events):
+    state, log = "created", []
+    for action in events:
+        nxt = ALLOWED[state].get(action)
+        if nxt is None:
+            log.append(f"REJECT {action:<8} in state {state}")
+        else:
+            log.append(f"ok     {action:<8} {state} -> {nxt}")
+            state = nxt
+    return log
+
+scenarios = {
+    "normal order":           ["pay", "ship", "deliver"],
+    "ship without paying":    ["ship", "deliver"],
+    "refund twice":           ["pay", "refund", "refund"],
+    "cancel after shipping":  ["pay", "ship", "cancel"],
+}
+for name, events in scenarios.items():
+    print(name)
+    for line in apply(events):
+        print("  " + line)
+
+# normal order
+#   ok     pay      created -> paid
+#   ok     ship     paid -> shipped
+#   ok     deliver  shipped -> delivered
+# ship without paying
+#   REJECT ship     in state created
+#   REJECT deliver  in state created
+# refund twice
+#   ok     pay      created -> paid
+#   ok     refund   paid -> refunded
+#   REJECT refund   in state refunded
+# cancel after shipping
+#   ok     pay      created -> paid
+#   ok     ship     paid -> shipped
+#   REJECT cancel   in state shipped
+```
+
+Halat database me rakhein aur action ki usi transaction me badlein, taa ke do mutawazi "refund" requests dono "paid" na dekh sakein.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Spot referral bonus abuse">
+
+<Tr>
+<En>
+Seven new accounts each claimed a $20 referral bonus. Link accounts that share a device ID, a payment card or a (normalised) delivery address, flag any value shared by three or more accounts, and report how many bonuses to hold for review.
+</En>
+<Ur>
+Saat naye accounts ne $20 ka referral bonus liya. Mushtarka device ID, payment card ya (normalise kiya) delivery address wale accounts jorein, teen ya zyada accounts me mushtarka har value nishan zad karein, aur batayen ke kitne bonus review ke liye roke jayen.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from collections import defaultdict
+
+# Sign-ups that each used the $20 referral bonus. Fraudsters create "new" customers from the same few devices and cards.
+signups = [
+    ("u1", "dev-A", "card-4417", "12 Oak St"), ("u2", "dev-B", "card-0921", "7 Elm Ave"),
+    ("u3", "dev-C", "card-5555", "3 Pine Rd"), ("u4", "dev-C", "card-5555", "3 Pine Rd"),
+    ("u5", "dev-C", "card-5555", "3 Pine Road"), ("u6", "dev-C", "card-6666", "3 Pine Rd"),
+    ("u7", "dev-D", "card-7777", "9 Birch Ln"),
+]
+links = defaultdict(set)
+for user, device, card, addr in signups:
+    norm_addr = addr.lower().replace("road", "rd")
+    for key in (f"device:{device}", f"card:{card}", f"address:{norm_addr}"):
+        links[key].add(user)
+
+suspicious = {k: sorted(v) for k, v in links.items() if len(v) >= 3}
+for key, users in sorted(suspicious.items()):
+    print(f"{key:<22} shared by {len(users)} accounts: {users}")
+flagged = sorted(set().union(*suspicious.values()))
+print(f"bonuses to hold for review: {len(flagged)} accounts, ${20 * len(flagged)}")
+
+# address:3 pine rd      shared by 4 accounts: ['u3', 'u4', 'u5', 'u6']
+# card:card-5555         shared by 3 accounts: ['u3', 'u4', 'u5']
+# device:dev-C           shared by 4 accounts: ['u3', 'u4', 'u5', 'u6']
+# bonuses to hold for review: 4 accounts, $80
+```
+
+Normalising addresses caught "3 Pine Road" as the same place as "3 Pine Rd". Real fraud systems combine many weak signals and hold rewards for review rather than blocking accounts outright, because families genuinely share devices and addresses.
+
+</En>
+<Ur>
+
+```text
+from collections import defaultdict
+
+# Sign-ups that each used the $20 referral bonus. Fraudsters create "new" customers from the same few devices and cards.
+signups = [
+    ("u1", "dev-A", "card-4417", "12 Oak St"), ("u2", "dev-B", "card-0921", "7 Elm Ave"),
+    ("u3", "dev-C", "card-5555", "3 Pine Rd"), ("u4", "dev-C", "card-5555", "3 Pine Rd"),
+    ("u5", "dev-C", "card-5555", "3 Pine Road"), ("u6", "dev-C", "card-6666", "3 Pine Rd"),
+    ("u7", "dev-D", "card-7777", "9 Birch Ln"),
+]
+links = defaultdict(set)
+for user, device, card, addr in signups:
+    norm_addr = addr.lower().replace("road", "rd")
+    for key in (f"device:{device}", f"card:{card}", f"address:{norm_addr}"):
+        links[key].add(user)
+
+suspicious = {k: sorted(v) for k, v in links.items() if len(v) >= 3}
+for key, users in sorted(suspicious.items()):
+    print(f"{key:<22} shared by {len(users)} accounts: {users}")
+flagged = sorted(set().union(*suspicious.values()))
+print(f"bonuses to hold for review: {len(flagged)} accounts, ${20 * len(flagged)}")
+
+# address:3 pine rd      shared by 4 accounts: ['u3', 'u4', 'u5', 'u6']
+# card:card-5555         shared by 3 accounts: ['u3', 'u4', 'u5']
+# device:dev-C           shared by 4 accounts: ['u3', 'u4', 'u5', 'u6']
+# bonuses to hold for review: 4 accounts, $80
+```
+
+Addresses normalise karne se "3 Pine Road" ko "3 Pine Rd" wali jagah pakra gaya. Asal fraud systems bohat se kamzor ishare milate aur accounts ko seedha block karne ke bajaye rewards review ke liye rokte, kyunke khandan waqai devices aur addresses share karte hain.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Why don't scanners usually find business logic flaws?">
+<Option>They are too slow</Option>
+<Option correct>Every request is valid; only someone who knows the rules sees the problem</Option>
+<Option>They only test HTTPS</Option>
+<Explanation>The bug is in what the business should allow.</Explanation>
+</Question>
+<Question q="A quantity of -2 is accepted and lowers the bill. What is missing?">
+<Option>Type validation</Option>
+<Option correct>A business rule enforcing a minimum quantity</Option>
+<Option>HTTPS</Option>
+<Explanation>-2 is a valid integer; the range rule is what matters.</Explanation>
+</Question>
+<Question q="Ten parallel redemptions of a $50 card all succeed. What is the root cause?">
+<Option>A weak password</Option>
+<Option correct>A check-then-act race condition</Option>
+<Option>Missing CSRF protection</Option>
+<Explanation>All requests passed the check before any update.</Explanation>
+</Question>
+<Question q="Which fix makes the gift card redemption safe?">
+<Option>Adding a delay</Option>
+<Option correct>A single conditional UPDATE that checks and deducts atomically</Option>
+<Option>Checking the balance twice</Option>
+<Explanation>The database applies the check and the change together.</Explanation>
+</Question>
+<Question q="How do you prevent confirming an order without paying?">
+<Option>Hide the confirm button</Option>
+<Option correct>Check the order's state on the server before each step</Option>
+<Option>Use a longer session</Option>
+<Explanation>Model the workflow as a state machine.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Business logic flaws use valid requests to break business rules; you find them by understanding the workflow.
+- Test what happens when steps are skipped, repeated, reordered, given odd values or run in parallel.
+- Enforce ranges, invariants and limits on the server, stored per customer in the database.
+- Model workflows as state machines and re-check data between steps.
+- Make money, stock and quota changes atomic: conditional updates, locks, unique constraints, idempotency keys.
+
+</En>
+<Ur>
+
+- Business logic flaws jaiz requests se business qawaid torti; inhe workflow samajh kar dhoondte hain.
+- Test karein jab qadam chhoote, dohraye, tarteeb badli, ajeeb values di ya mutawazi chalaye jayen to kya hota.
+- Hudood, invariants aur limits server par nafiz karein, database me har customer ke hisaab se.
+- Workflows ko state machines ki tarah banayen aur qadmon ke darmiyan data dobara check karein.
+- Paise, stock aur quota ki tabdeeliyan atomic banayen: shart wale updates, locks, unique constraints, idempotency keys.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about business logic">
+
+**Single-packet attacks.** Testers send many HTTP/2 requests in one network packet so they arrive together, making races reproducible; Burp's Repeater can send a group in parallel.
+
+**Isolation levels.** Databases offer READ COMMITTED, REPEATABLE READ and SERIALIZABLE; higher isolation prevents some races at a performance cost, and the right choice depends on the operation.
+
+**Idempotency.** Payment APIs accept an idempotency key so retries after a timeout don't charge twice; apply the same idea to your own sensitive endpoints.
+
+**Abuse cases.** Alongside user stories, write "abuse stories" during design: how would a dishonest customer exploit this feature?
+
+**Monitoring.** Alert on business anomalies, such as negative totals, refunds above payments or one card used across many accounts, not only on technical errors.
+
+</DeepDive>
+
+<DeepDive title="Real world: the gift card that paid for everything">
+
+An online retailer let customers apply store credit at checkout. The code read the credit balance, created the order, then deducted the credit. A user discovered that submitting the checkout form from several browser tabs at the same instant created several orders, each paid with the same credit.
+
+Over a weekend, a small group bought thousands of dollars of electronics with a few hundred dollars of credit. Nothing failed technically; the logs showed only successful orders.
+
+The fixes:
+
+1. Credit deduction became one conditional UPDATE inside the order transaction.
+2. Orders paid with credit required the deduction to succeed before the order existed.
+3. A daily report compared credit issued, credit used and orders paid with credit.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Write down the business rules** and test the rules, not just the screens.
+- **Recompute on the server** everything that matters: prices, totals, discounts, eligibility.
+- **Enforce state and limits in the database**, where they survive logout and parallel requests.
+- **Assume concurrency**: every check-then-act on money or stock is a potential race.
+- **Watch the business metrics** for anomalies that technical monitoring misses.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is a business logic vulnerability?">
+A flaw in the application's rules or workflow that lets a user achieve something the business didn't intend using requests that are technically valid, such as applying a discount repeatedly, skipping payment or setting a negative quantity.
+</QA>
+
+<QA q="How do you test for business logic flaws?">
+Learn the intended workflow and rules, then try skipping, repeating and reordering steps, changing values between steps, using boundary and negative values, reusing one-time items and sending requests in parallel, comparing the outcome with what the business should allow.
+</QA>
+
+<QA q="Explain a race condition in a web application and how to fix it.">
+When two or more requests run at the same time and each passes a check before any updates the data, such as several withdrawals all seeing enough balance. Fix it by making the check and update atomic, for example a conditional UPDATE, row locks in a transaction or a unique constraint.
+</QA>
+
+<QA q="What is TOCTOU?">
+Time of check to time of use: the state checked by the program changes before the program acts on it, so the decision is based on stale information. Race conditions are the common web example.
+</QA>
+
+<QA q="How do idempotency keys help?">
+The client sends a unique key with a request; the server stores the result for that key and returns the same result if the request is repeated, so retries or duplicates don't perform the action twice.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Business logic flaw">Valid requests breaking business rules.</Term>
+  <Term name="Invariant">Condition that must always hold.</Term>
+  <Term name="Numeric abuse">Exploiting out-of-range or negative values.</Term>
+  <Term name="Limit abuse">Repeating a limited benefit.</Term>
+  <Term name="Workflow bypass">Skipping or reordering required steps.</Term>
+  <Term name="State machine">Allowed states and transitions.</Term>
+  <Term name="Race condition">Timing-dependent incorrect behaviour.</Term>
+  <Term name="Check-then-act">Separate read and write steps.</Term>
+  <Term name="Atomic operation">Indivisible check and update.</Term>
+  <Term name="TOCTOU">Gap between check and use.</Term>
+  <Term name="Row lock">Database lock on specific rows.</Term>
+  <Term name="Unique constraint">Database rule preventing duplicates.</Term>
+  <Term name="Idempotency key">Key making retries safe.</Term>
+  <Term name="Abuse case">Scenario of intentional misuse.</Term>
+  <Term name="Fraud signal">Indicator of coordinated abuse.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add a refund endpoint to the shop and test refunding more than was paid.
+2. Rewrite the coupon logic with a SQLite unique index and fire parallel requests at it.
+3. Write five abuse stories for a feature in one of your own projects.
+4. Try the business logic labs on PortSwigger Web Security Academy.
+5. Add an idempotency key to the pay endpoint and send the same payment twice.
+
+</DeepDive>
+
+Next: **API Security (OWASP API Top 10)**: the risks that matter most when your application is an API.
