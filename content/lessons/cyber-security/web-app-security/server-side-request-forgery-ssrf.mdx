@@ -1,0 +1,890 @@
+---
+title: "Server-Side Request Forgery (SSRF)"
+summary: "Server-side request forgery happens when an application fetches a URL that a user supplied, and the user points it somewhere only the server can reach: a cloud metadata service handing out credentials, an admin panel on localhost, or a database inside the network. Learn from zero where SSRF hides (link previews, webhooks, image and PDF fetchers, imports), why blocklists fail against alternate IP formats and redirects, and the layered defences: origin allow-lists, validating resolved addresses, no redirects, disabled schemes, IMDSv2 and egress filtering. Then attack your own lab: a preview feature leaks fake metadata credentials directly, through a decimal IP and through a redirect, a string blocklist stops only the obvious case, and an exact allow-list with redirects disabled stops all three. Next build a resolver-based validator that blocks loopback, private, link-local, octal, hex and IPv6-mapped forms and odd schemes. Includes IMDSv2 tokens and an egress proxy. Verified with FastAPI, httpx and Python 3.13."
+level: intermediate
+minutes: 40
+prerequisites: ["Burp Suite Fundamentals", "Network Segmentation and DMZs"]
+tags: ["security", "web security", "SSRF", "cloud security", "OWASP"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Many features make a **server send an HTTP request to a URL the user provides**: link previews, "import from URL", profile pictures from a link, PDF or screenshot generators, and **webhooks**. **Server-side request forgery (SSRF)** is when an attacker points that feature at a place **only the server can reach**. The request now comes **from inside**: from the server's network position, with its firewall rules and its trust. Typical targets are the **cloud metadata service** at `169.254.169.254`, which on many setups hands out temporary **credentials** for the server's cloud role; admin panels and databases bound to **localhost** or private addresses; and other internal services that never expected outside requests. SSRF is in the OWASP Top 10 for this reason, and it has led to some of the largest cloud data breaches. Defending against it is tricky because URLs are slippery: `127.0.0.1` can also be written as `2130706433`, `0x7f.1` or `[::ffff:127.0.0.1]`, a harmless host can **redirect** to an internal one, and a domain can **resolve** to a private address (or change what it resolves to between check and use, called DNS rebinding). So string **blocklists don't work**. Good defences are layered: an **allow-list** of exact origins when possible; otherwise **resolve the hostname, reject non-public addresses, and connect to the address you checked**; **don't follow redirects** (or re-check every hop); allow only `http` and `https`; protect metadata with **IMDSv2** (a token that a simple GET can't obtain); and filter the server's **outbound** traffic so it can only reach what it needs.
+</En>
+<Ur>
+Bohat se features **server ko user ke diye URL par HTTP request bhejne** par majboor karte: link previews, "URL se import", link se profile picture, PDF ya screenshot banane wale, aur **webhooks**. **Server-side request forgery (SSRF)** tab hai jab hamla awar us feature ko aisi jagah ki taraf kare **jahan sirf server pohanch sakta**. Ab request **andar se** aati: server ki network jagah se, us ke firewall rules aur us ke bharose ke saath. Aam nishane **cloud metadata service** `169.254.169.254` par, jo bohat se setups par server ke cloud role ke aarzi **credentials** deti; **localhost** ya private addresses par bound admin panels aur databases; aur doosri andaruni services jinhe kabhi bahar ki requests ki tawaqqo nahi thi. Isi wajah se SSRF OWASP Top 10 me hai, aur is ne sab se bare cloud data breaches me se kuch karwaye. Is ka difa mushkil hai kyunke URLs phisalne wale hain: `127.0.0.1` ko `2130706433`, `0x7f.1` ya `[::ffff:127.0.0.1]` bhi likha ja sakta, be-zarar host andaruni host par **redirect** kar sakta, aur domain private address par **resolve** ho sakta (ya check aur istemal ke darmiyan badal sakta, jise DNS rebinding kehte hain). Isliye string **blocklists kaam nahi karti**. Achay difa tehon me hain: jab mumkin ho bilkul durust origins ki **allow-list**; warna **hostname resolve karein, ghair public addresses radd karein, aur usi address par connect karein jo check kiya**; **redirects follow na karein** (ya har qadam dobara check karein); sirf `http` aur `https` ki ijazat; metadata ko **IMDSv2** se mehfooz karein (aisa token jo saada GET hasil nahi kar sakta); aur server ki **bahar jane wali** traffic filter karein taa ke ye sirf zaroori jaghon tak pohanche.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Where SSRF hides | Example parameter |
+| --- | --- |
+| Link previews and unfurling | `url=` |
+| Import from URL, RSS readers | `feed=`, `source=` |
+| Avatars and images from a link | `avatar_url=` |
+| PDF, screenshot and HTML renderers | HTML containing `<img src>` or `<iframe>` |
+| Webhooks and callbacks | `callback_url=` |
+| XML parsers with external entities | XXE leading to SSRF |
+
+| Defence | Stops |
+| --- | --- |
+| **Exact origin allow-list** | almost everything, when the set of destinations is known |
+| **Resolve and check every address** | private, loopback, link-local, encoded IPs |
+| **Connect to the checked IP** | DNS rebinding between check and use |
+| **No redirects** (or re-check each) | redirect from an allowed host to an internal one |
+| **Only http and https** | `file://`, `gopher://`, `dict://` tricks |
+| **IMDSv2 / metadata protection** | credential theft through simple GETs |
+| **Egress filtering** | reaching anything the app doesn't need |
+
+</En>
+<Ur>
+
+| SSRF kahan chhupta | Misali parameter |
+| --- | --- |
+| Link previews aur unfurling | `url=` |
+| URL se import, RSS readers | `feed=`, `source=` |
+| Link se avatars aur tasveeren | `avatar_url=` |
+| PDF, screenshot aur HTML renderers | `<img src>` ya `<iframe>` wala HTML |
+| Webhooks aur callbacks | `callback_url=` |
+| External entities wale XML parsers | XXE se SSRF |
+
+| Difa | Kya rokta |
+| --- | --- |
+| **Durust origin allow-list** | taqreeban sab kuch, jab manzilen maloom hon |
+| **Resolve kar ke har address check** | private, loopback, link-local, encoded IPs |
+| **Check kiye IP par connect** | check aur istemal ke darmiyan DNS rebinding |
+| **Redirects nahi** (ya har ek dobara check) | ijazat wale host se andaruni host par redirect |
+| **Sirf http aur https** | `file://`, `gopher://`, `dict://` chaalein |
+| **IMDSv2 / metadata hifazat** | saade GETs se credential chori |
+| **Egress filtering** | har us cheez tak pohanch jo app ko nahi chahiye |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- The server sits inside the network with access attackers don't have; SSRF borrows that access.
+- In the cloud, one SSRF to the metadata service can hand out credentials for the whole application role.
+- URL features are everywhere in modern apps, and naive filters are easy to bypass.
+
+</En>
+<Ur>
+
+- Server network ke andar baitha aur aisi pohanch rakhta jo hamla awaron ke paas nahi; SSRF woh pohanch udhaar leta.
+- Cloud me metadata service ki taraf ek SSRF poore application role ke credentials de sakta.
+- Jadeed apps me URL features har jagah hain, aur saade filters aasani se bypass hote hain.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Feature | Recommended design |
+| --- | --- |
+| Fetch from a few known services | hard-code or allow-list exact origins |
+| User-supplied webhooks | resolve, block non-public addresses, pin the IP, no redirects, short timeouts, egress proxy |
+| Image or avatar from a URL | fetch through an isolated service with no network access to internal systems |
+| HTML to PDF rendering | disable network access in the renderer, or allow-list asset hosts |
+| Any cloud workload | IMDSv2 required with hop limit 1, least-privilege role |
+
+</En>
+<Ur>
+
+| Feature | Tajweez shuda design |
+| --- | --- |
+| Chand maloom services se fetch | durust origins hard-code ya allow-list |
+| User ke diye webhooks | resolve, ghair public addresses block, IP pin, redirects nahi, chhote timeouts, egress proxy |
+| URL se tasveer ya avatar | aisi alag service se fetch jis ki andaruni systems tak network pohanch na ho |
+| HTML se PDF rendering | renderer me network access band, ya asset hosts ki allow-list |
+| Koi bhi cloud workload | hop limit 1 ke saath IMDSv2 lazmi, least-privilege role |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+def fetch_for_user(url):
+    u = urlsplit(url)
+    require u.scheme in {"https"} and no user:pass
+    ips = resolve(u.hostname)
+    require every ip is public (not loopback/private/link-local/reserved, IPv4-mapped checked too)
+    connect to ips[0] with Host header = u.hostname, follow_redirects=False, timeout=3s
+    send through an egress proxy that allows only expected destinations
+```
+
+</En>
+<Ur>
+
+```text
+def fetch_for_user(url):
+    u = urlsplit(url)
+    require u.scheme in {"https"} and no user:pass
+    ips = resolve(u.hostname)
+    require every ip is public (not loopback/private/link-local/reserved, IPv4-mapped checked too)
+    connect to ips[0] with Host header = u.hostname, follow_redirects=False, timeout=3s
+    send through an egress proxy that allows only expected destinations
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a company receptionist who fetches documents for visitors**.
+
+- A visitor in the lobby says "could you bring me the brochure from the public rack?" Fine.
+- Then they say "could you bring me the folder from the CEO's office?" The receptionist has a badge that opens that door, and the visitor doesn't. That's SSRF: the visitor uses the receptionist's access.
+- A rule like "never fetch from the CEO's office" fails when the visitor says "fetch from room 2130706433" or "fetch from the public rack, and if there's a note there saying go to the CEO's office, follow it".
+- The fix is a list of **exactly which racks** the receptionist may fetch from, **no following notes**, and a badge that doesn't open the CEO's office in the first place (egress filtering, least privilege, IMDSv2).
+
+</En>
+<Ur>
+
+**Company ka receptionist socheyn jo visitors ke liye kaghazat laata.**
+
+- Lobby me visitor kehta "kya aap public rack se brochure la denge?" Theek hai.
+- Phir woh kehta "kya aap CEO ke daftar se folder la denge?" Receptionist ke paas aisa badge hai jo woh darwaza kholta, aur visitor ke paas nahi. Ye SSRF hai: visitor receptionist ki pohanch istemal karta.
+- "CEO ke daftar se kabhi mat lana" jaisa qaida nakam hota jab visitor kehta "kamra 2130706433 se le aao" ya "public rack se le aao, aur wahan note ho ke CEO ke daftar jao to us par amal karna".
+- Hal ye hai ke receptionist **bilkul kin racks** se la sakta us ki list, **notes par amal nahi**, aur aisa badge jo pehle se hi CEO ka daftar na khole (egress filtering, least privilege, IMDSv2).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **SSRF** | Making a server send requests the attacker chooses | preview of an internal URL |
+| **Metadata service** | Cloud endpoint giving instance info and credentials | 169.254.169.254 |
+| **IMDSv2** | Token-protected AWS metadata service | PUT for a token first |
+| **Blind SSRF** | Server makes the request but doesn't show the response | detected by timing or callbacks |
+| **Allow-list** | Only listed destinations permitted | assets CDN origin |
+| **Blocklist** | Listed destinations forbidden | "127.0.0.1" string check |
+| **Alternate IP encoding** | Same address written differently | 2130706433, 0x7f.1 |
+| **IPv4-mapped IPv6** | IPv4 address inside IPv6 notation | ::ffff:127.0.0.1 |
+| **Open redirect** | Endpoint that redirects anywhere | /go?to= |
+| **DNS rebinding** | Name resolves to a public IP at check, private at use | TTL 0 tricks |
+| **Egress filtering** | Controlling where servers may connect out | outbound proxy |
+| **Link-local** | Addresses only valid on the local link | 169.254.0.0/16 |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **SSRF** | Server se hamla awar ki chuni requests bhejwana | andaruni URL ka preview |
+| **Metadata service** | Instance maloomat aur credentials dene wala cloud endpoint | 169.254.169.254 |
+| **IMDSv2** | Token se mehfooz AWS metadata service | pehle token ke liye PUT |
+| **Blind SSRF** | Server request karta lekin response nahi dikhata | timing ya callbacks se pakra jata |
+| **Allow-list** | Sirf list ki manzilen jaiz | assets CDN origin |
+| **Blocklist** | List ki manzilen mana | "127.0.0.1" string check |
+| **Alternate IP encoding** | Wahi address mukhtalif tareeqe se | 2130706433, 0x7f.1 |
+| **IPv4-mapped IPv6** | IPv6 shakal me IPv4 address | ::ffff:127.0.0.1 |
+| **Open redirect** | Kahin bhi redirect karne wala endpoint | /go?to= |
+| **DNS rebinding** | Naam check par public IP, istemal par private | TTL 0 chaalein |
+| **Egress filtering** | Servers kahan connect kar sakte, ka qaboo | outbound proxy |
+| **Link-local** | Sirf local link par chalne wale addresses | 169.254.0.0/16 |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Tr>
+<En>
+Everything runs on your own machine: the "internal" metadata service, the asset host and the app are all small local servers, and the "credentials" are fake. Only test SSRF on applications you own or are authorised to test.
+</En>
+<Ur>
+Sab kuch aap ki apni machine par chalta: "andaruni" metadata service, asset host aur app sab chhote local servers hain, aur "credentials" jaali hain. SSRF sirf un applications par test karein jo aap ki hon ya jinhe test karne ki ijazat ho.
+</Ur>
+</Tr>
+
+<Walkthrough>
+
+<Step title="Three preview endpoints against three tricks">
+
+<Tr>
+<En>
+We start three local services: an **internal metadata service** on `127.0.0.1:8899` that returns fake cloud credentials, an **asset host** on `127.0.0.2:8900` with a picture and a redirect an attacker has planted, and our **app** on port 8000. The app has three versions of a URL preview: `/preview` fetches anything and follows redirects; `/preview-blocklist` rejects URLs containing a few bad strings; `/preview-allowlist` accepts only the exact asset origin and refuses redirects. We try four URLs against each: the real asset, the metadata URL, the metadata URL with the IP written as a decimal number, and the planted redirect.
+</En>
+<Ur>
+Hum teen local services shuru karte: `127.0.0.1:8899` par **andaruni metadata service** jo jaali cloud credentials lautati, `127.0.0.2:8900` par **asset host** jis par tasveer aur hamla awar ka lagaya redirect hai, aur port 8000 par hamari **app**. App ke URL preview ke teen versions hain: `/preview` kuch bhi fetch karta aur redirects follow karta; `/preview-blocklist` chand buri strings wale URLs radd karta; `/preview-allowlist` sirf bilkul durust asset origin qubool karta aur redirects se inkar karta. Hum har ek par chaar URLs aazmate: asal asset, metadata URL, IP ko decimal number likha metadata URL, aur lagaya gaya redirect.
+</Ur>
+</Tr>
+
+```bash
+export UV_EXCLUDE_NEWER=2025-06-01T00:00:00Z
+uv venv -q --python 3.13 .venv && uv pip install -q --python .venv "fastapi==0.115.12" "uvicorn==0.34.2" "httpx==0.28.1"
+# Lab on this machine: an "internal" metadata service, a public-looking asset host, and our app
+cat > internal.py <<'EOF'
+from fastapi import FastAPI
+app = FastAPI()
+@app.get("/latest/meta-data/iam/credentials")          # stands in for a cloud metadata service
+def creds():
+    return {"AccessKeyId": "EXAMPLE_KEY_ID", "SecretAccessKey": "acme_test_secret_do_not_use"}
+EOF
+cat > assets.py <<'EOF'
+from fastapi import FastAPI
+from fastapi.responses import PlainTextResponse, RedirectResponse
+app = FastAPI()
+@app.get("/cat.txt", response_class=PlainTextResponse)
+def cat():
+    return "a picture of a cat"
+@app.get("/r/latest")                                    # a redirect an attacker managed to place here
+def r():
+    return RedirectResponse("http://127.0.0.1:8899/latest/meta-data/iam/credentials")
+EOF
+cat > app.py <<'EOF'
+from urllib.parse import urlsplit
+import httpx
+from fastapi import FastAPI, HTTPException
+app = FastAPI()
+client = httpx.Client(timeout=3, trust_env=False)
+
+@app.get("/preview")                                       # 1. fetches whatever it's given
+def preview(url: str):
+    return {"body": client.get(url, follow_redirects=True).text[:80]}
+
+@app.get("/preview-blocklist")                             # 2. blocks a few strings
+def preview_blocklist(url: str):
+    if any(bad in url for bad in ("127.0.0.1", "localhost", "169.254.169.254")):
+        raise HTTPException(400, "blocked")
+    return {"body": client.get(url, follow_redirects=True).text[:80]}
+
+ALLOWED = {("http", "127.0.0.2", 8900)}                     # the asset host is the only allowed origin
+@app.get("/preview-allowlist")                             # 3. exact origin allow-list, no redirects
+def preview_allowlist(url: str):
+    u = urlsplit(url)
+    if (u.scheme, u.hostname, u.port) not in ALLOWED or u.username or u.password:
+        raise HTTPException(400, "origin not allowed")
+    r = client.get(url, follow_redirects=False)
+    if r.is_redirect:
+        raise HTTPException(400, "redirects not followed")
+    return {"body": r.text[:80]}
+EOF
+for svc in "internal 127.0.0.1 8899" "assets 127.0.0.2 8900" "app 127.0.0.1 8000"; do set -- $svc
+  .venv/bin/uvicorn $1:app --host $2 --port $3 --log-level critical & done
+sleep 3
+
+try() {  # endpoint label url-to-preview
+  out=$(curl -s --noproxy '*' -G "http://127.0.0.1:8000/$1" --data-urlencode "url=$3")
+  printf "  %-12s %s\n" "$2" "$(echo "$out" | cut -c1-72)"
+}
+echo "the test URLs:"
+echo "  asset       http://127.0.0.2:8900/cat.txt"
+echo "  internal    http://127.0.0.1:8899/latest/meta-data/iam/credentials"
+echo "  decimal-ip  http://2130706433:8899/latest/meta-data/iam/credentials   (2130706433 = 127.0.0.1)"
+echo "  redirect    http://127.0.0.2:8900/r/latest   (asset host answers 307 -> internal)"
+for ep in preview preview-blocklist preview-allowlist; do
+  echo "--- /$ep"
+  try $ep asset      http://127.0.0.2:8900/cat.txt
+  try $ep internal   http://127.0.0.1:8899/latest/meta-data/iam/credentials
+  try $ep decimal-ip http://2130706433:8899/latest/meta-data/iam/credentials
+  try $ep redirect   http://127.0.0.2:8900/r/latest
+done
+kill $(jobs -p); wait 2>/dev/null
+```
+
+```text output
+the test URLs:
+  asset       http://127.0.0.2:8900/cat.txt
+  internal    http://127.0.0.1:8899/latest/meta-data/iam/credentials
+  decimal-ip  http://2130706433:8899/latest/meta-data/iam/credentials   (2130706433 = 127.0.0.1)
+  redirect    http://127.0.0.2:8900/r/latest   (asset host answers 307 -> internal)
+--- /preview
+  asset        {"body":"a picture of a cat"}
+  internal     {"body":"{\"AccessKeyId\":\"EXAMPLE_KEY_ID\",\"SecretAccessKey\":\"acme_
+  decimal-ip   {"body":"{\"AccessKeyId\":\"EXAMPLE_KEY_ID\",\"SecretAccessKey\":\"acme_
+  redirect     {"body":"{\"AccessKeyId\":\"EXAMPLE_KEY_ID\",\"SecretAccessKey\":\"acme_
+--- /preview-blocklist
+  asset        {"body":"a picture of a cat"}
+  internal     {"detail":"blocked"}
+  decimal-ip   {"body":"{\"AccessKeyId\":\"EXAMPLE_KEY_ID\",\"SecretAccessKey\":\"acme_
+  redirect     {"body":"{\"AccessKeyId\":\"EXAMPLE_KEY_ID\",\"SecretAccessKey\":\"acme_
+--- /preview-allowlist
+  asset        {"body":"a picture of a cat"}
+  internal     {"detail":"origin not allowed"}
+  decimal-ip   {"detail":"origin not allowed"}
+  redirect     {"detail":"redirects not followed"}
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The unprotected `/preview` returned the asset, and also the **fake credentials** for all three attacks. The attacker never connected to port 8899; the **server** did, from the inside, and passed the answer back. On a real cloud server this is how role credentials leak.
+- The **blocklist** caught only the literal `127.0.0.1`. `2130706433` is the same address written as one number (127×2²⁴ + 1), which the operating system happily accepts, and the **redirect** URL contained no bad string at all: the asset host answered with a 307 to the internal URL, and the HTTP client followed it. Blocklists check the text of the URL, but what matters is where the connection actually goes.
+- The **allow-list** version passed the real asset and blocked all three attacks: the internal and decimal URLs aren't the allowed origin, and the redirect was **not followed**. An exact list of allowed origins plus no redirects is the strongest fix whenever the feature only needs a known set of destinations.
+
+</En>
+<Ur>
+
+- Be-hifazat `/preview` ne asset lautaya, aur teeno hamlon ke liye **jaali credentials** bhi. Hamla awar ne kabhi port 8899 se connect nahi kiya; **server** ne andar se kiya, aur jawab wapas de diya. Asal cloud server par role credentials isi tarah leak hote hain.
+- **Blocklist** ne sirf lafzi `127.0.0.1` pakra. `2130706433` wahi address ek number ki shakal me hai (127×2²⁴ + 1), jise operating system khushi se qubool karta, aur **redirect** URL me koi buri string thi hi nahi: asset host ne andaruni URL ki taraf 307 se jawab diya, aur HTTP client ne use follow kiya. Blocklists URL ka text check karti, lekin ahem ye hai ke connection asal me kahan jata.
+- **Allow-list** version ne asal asset guzara aur teeno hamle roke: andaruni aur decimal URLs ijazat wala origin nahi, aur redirect **follow nahi** hua. Ijazat wale origins ki bilkul durust list aur redirects nahi sab se mazboot hal hai jab bhi feature ko sirf maloom manzilen chahiyen.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Validate the resolved address when you can't allow-list">
+
+<Tr>
+<En>
+Webhooks and link previews must accept URLs you can't list in advance. `safe_target.py` shows the next-best check: allow only `http` and `https`, refuse credentials in the URL, **resolve** the hostname the way the operating system does, and reject the URL if **any** resolved address is not global, treating IPv4-mapped IPv6 as IPv4. It returns the address to connect to, so the request can go to exactly that IP. We test a name that doesn't resolve, many ways of writing loopback, the metadata address, a private address, `0.0.0.0`, a public IP, other schemes and a URL with credentials.
+</En>
+<Ur>
+Webhooks aur link previews ko aise URLs qubool karne hote jo aap pehle se list nahi kar sakte. `safe_target.py` doosra behtareen check dikhati: sirf `http` aur `https` ki ijazat, URL me credentials se inkar, hostname ko us tarah **resolve** karna jaise operating system karta, aur URL radd karna agar **koi bhi** resolve hua address global na ho, IPv4-mapped IPv6 ko IPv4 samajh kar. Ye connect karne ka address lautati, taa ke request bilkul usi IP par jaye. Hum na resolve hone wala naam, loopback likhne ke bohat se tareeqe, metadata address, private address, `0.0.0.0`, public IP, doosri schemes aur credentials wala URL test karte hain.
+</Ur>
+</Tr>
+
+```bash
+cat > safe_target.py <<'EOF'
+# When users may supply arbitrary URLs (webhooks, link previews), validate the RESOLVED addresses,
+# reject anything internal, and connect to the exact address you checked (stops DNS rebinding).
+import ipaddress, socket
+from urllib.parse import urlsplit
+
+def check(url):
+    u = urlsplit(url)
+    if u.scheme not in ("http", "https"):
+        return None, f"scheme {u.scheme!r} not allowed"
+    if u.username or u.password:
+        return None, "credentials in URL not allowed"
+    host = u.hostname
+    if not host:
+        return None, "no host"
+    try:
+        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return None, "does not resolve"
+    addrs = {ipaddress.ip_address(i[4][0]) for i in infos}
+    for a in addrs:
+        a = getattr(a, "ipv4_mapped", None) or a     # ::ffff:127.0.0.1 counts as 127.0.0.1
+        if not a.is_global:                            # private, loopback, link-local, reserved, unspecified...
+            return None, f"resolves to non-public {a}"
+    return sorted(map(str, addrs))[0], "ok"            # connect to THIS address, with the Host header set
+
+tests = [
+    "https://hooks.example.invalid/acme",                 # a name that does not resolve
+    "http://127.0.0.1:8899/latest/meta-data/",
+    "http://2130706433/",
+    "http://0x7f.1/",
+    "http://0177.0.0.1/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.5:6379/",
+    "http://0.0.0.0:8000/",
+    "http://8.8.8.8/",
+    "file:///etc/passwd",
+    "gopher://127.0.0.1:6379/_INFO",
+    "http://user:pass@8.8.8.8/",
+]
+for t in tests:
+    ip, why = check(t)
+    print(f"{'ALLOW' if ip else 'DENY '}  {t:<42} {why if not ip else 'connect to ' + ip}")
+EOF
+python3 safe_target.py
+```
+
+```text output
+DENY   https://hooks.example.invalid/acme         does not resolve
+DENY   http://127.0.0.1:8899/latest/meta-data/    resolves to non-public 127.0.0.1
+DENY   http://2130706433/                         resolves to non-public 127.0.0.1
+DENY   http://0x7f.1/                             resolves to non-public 127.0.0.1
+DENY   http://0177.0.0.1/                         resolves to non-public 127.0.0.1
+DENY   http://[::ffff:127.0.0.1]/                 resolves to non-public 127.0.0.1
+DENY   http://169.254.169.254/latest/meta-data/   resolves to non-public 169.254.169.254
+DENY   http://10.0.0.5:6379/                      resolves to non-public 10.0.0.5
+DENY   http://0.0.0.0:8000/                       resolves to non-public 0.0.0.0
+ALLOW  http://8.8.8.8/                            connect to 8.8.8.8
+DENY   file:///etc/passwd                         scheme 'file' not allowed
+DENY   gopher://127.0.0.1:6379/_INFO              scheme 'gopher' not allowed
+DENY   http://user:pass@8.8.8.8/                  credentials in URL not allowed
+```
+
+<Happened>
+<Tr>
+<En>
+
+- **Decimal**, **hex** (`0x7f.1`), **octal** (`0177.0.0.1`) and **IPv4-mapped IPv6** forms all resolved to `127.0.0.1` and were blocked. Because the check uses the operating system's resolver and the `ipaddress` module, it sees the real address however the URL spells it.
+- The **metadata** address (link-local), a **private** address and `0.0.0.0` were blocked by the same rule: `is_global` is false for every special-purpose range, which is safer than listing ranges by hand.
+- `file://` and `gopher://` were refused by scheme; these were historically used to read local files or talk to internal services like Redis through SSRF. Credentials in the URL were refused too.
+- Only the public address was allowed, and the function returned **the IP to connect to**. The caller should connect to that exact address (sending the original hostname in the `Host` header and for TLS), so a DNS name can't resolve to a public IP during the check and a private one during the request (**DNS rebinding**). Combine this with no redirects, short timeouts, response size limits and an egress proxy.
+
+</En>
+<Ur>
+
+- **Decimal**, **hex** (`0x7f.1`), **octal** (`0177.0.0.1`) aur **IPv4-mapped IPv6** shaklen sab `127.0.0.1` par resolve huin aur block huin. Kyunke check operating system ka resolver aur `ipaddress` module istemal karta, ye asal address dekhta chahe URL use kaise bhi likhe.
+- **Metadata** address (link-local), **private** address aur `0.0.0.0` usi qaide se block hue: har khaas maqsad wali range ke liye `is_global` false hai, jo haath se ranges list karne se zyada mehfooz hai.
+- `file://` aur `gopher://` scheme ki wajah se radd hue; ye tareekhi tor par SSRF ke zariye local files parhne ya Redis jaisi andaruni services se baat karne me istemal hote the. URL me credentials bhi radd hue.
+- Sirf public address ki ijazat mili, aur function ne **connect karne wala IP** lautaya. Bulane wale ko bilkul usi address se connect karna chahiye (asal hostname `Host` header aur TLS ke liye bhejte hue), taa ke DNS naam check ke dauran public IP aur request ke dauran private IP par resolve na ho sake (**DNS rebinding**). Ise redirects nahi, chhote timeouts, response size hudood aur egress proxy ke saath milayen.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Blocking strings in the URL">
+
+```text
+if "127.0.0.1" in url or "localhost" in url or "169.254" in url:
+    reject()
+requests.get(url)            # follows redirects, any scheme the library supports
+```
+
+</Bad>
+<Good title="Allow-list, or validate the resolved IP and pin it">
+
+```text
+if origin(url) in ALLOWED_ORIGINS: fetch(url, follow_redirects=False)
+else:
+    ip = resolve_and_require_public(url)
+    fetch(url, connect_to=ip, follow_redirects=False, timeout=3, max_bytes=1_000_000)
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Metadata open to any request">
+
+```text
+EC2 instance with IMDSv1 enabled and an admin-like IAM role
+-> one SSRF returns working cloud credentials
+```
+
+</Bad>
+<Good title="Metadata hardened and roles minimal">
+
+```text
+IMDSv2 required, hop limit 1, the role allows only the S3 bucket the app uses,
+alerts when those credentials are used from outside the instance
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Checking the hostname, then fetching it again**: the second lookup can return a different address.
+- **Validating the first URL but following redirects** to wherever they lead.
+- **Returning the raw response or detailed errors** to the user, which turns blind SSRF into full SSRF and helps port scanning.
+- **Letting the fetcher reach the internal network** at all, when it could run in an isolated network.
+- **Forgetting other parsers**: SVG, XML and HTML renderers fetch URLs too.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Hostname check kar ke phir dobara fetch karna**: doosra lookup mukhtalif address lauta sakta.
+- **Pehla URL validate karna lekin redirects** jahan bhi le jayen follow karna.
+- **User ko kachcha response ya tafseeli errors lautana**, jo blind SSRF ko poora SSRF bana deta aur port scanning me madad karta.
+- **Fetcher ko andaruni network tak pohanchne dena** jab ye alag thalag network me chal sakta.
+- **Doosre parsers bhool jana**: SVG, XML aur HTML renderers bhi URLs fetch karte.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Why IMDSv2 stops simple SSRF">
+
+<Tr>
+<En>
+Model a metadata service in two modes. In IMDSv1 mode any GET returns credentials. In IMDSv2 mode a client must first send a **PUT** with a special header to get a token, then send the token with each GET. Show that a typical SSRF bug, which can only make plain GETs, gets credentials from v1 but a 401 from v2, while the instance's own SDK still works.
+</En>
+<Ur>
+Metadata service ko do modes me model karein. IMDSv1 mode me koi bhi GET credentials lautata. IMDSv2 mode me client ko pehle khaas header ke saath **PUT** bhej kar token lena hota, phir har GET ke saath token bhejna. Dikhayen ke aam SSRF bug, jo sirf saade GETs kar sakta, v1 se credentials paata lekin v2 se 401, jabke instance ka apna SDK ab bhi chalta.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+import secrets
+
+class MetadataService:
+    """IMDSv1 answers any GET. IMDSv2 first needs a PUT with a special header to get a session token."""
+    def __init__(self, v2_required):
+        self.v2, self.tokens = v2_required, set()
+    def handle(self, method, path, headers):
+        if method == "PUT" and path == "/latest/api/token" and "X-aws-ec2-metadata-token-ttl-seconds" in headers:
+            t = secrets.token_hex(8); self.tokens.add(t); return 200, t
+        if method == "GET" and path.startswith("/latest/meta-data/"):
+            if self.v2 and headers.get("X-aws-ec2-metadata-token") not in self.tokens:
+                return 401, "token required"
+            return 200, "EXAMPLE_KEY_ID / acme_test_secret_do_not_use"
+        return 405, "not allowed"
+
+def ssrf_fetch(service, url_path):
+    # a typical SSRF bug: the attacker controls the URL, but the app only does plain GETs with its own headers
+    return service.handle("GET", url_path, {"User-Agent": "preview-bot"})
+
+for label, v2 in (("IMDSv1", False), ("IMDSv2 required", True)):
+    svc = MetadataService(v2)
+    status, body = ssrf_fetch(svc, "/latest/meta-data/iam/security-credentials/web-role")
+    print(f"{label:<16} SSRF GET -> {status} {body}")
+
+svc = MetadataService(True)                                   # the instance's own SDK still works
+token = svc.handle("PUT", "/latest/api/token", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})[1]
+print("legitimate SDK with token ->", svc.handle("GET", "/latest/meta-data/iam/security-credentials/web-role",
+                                                {"X-aws-ec2-metadata-token": token})[0])
+
+# IMDSv1           SSRF GET -> 200 EXAMPLE_KEY_ID / acme_test_secret_do_not_use
+# IMDSv2 required  SSRF GET -> 401 token required
+# legitimate SDK with token -> 200
+```
+
+Setting the PUT response's hop limit to 1 also stops containers and proxies one network hop away from getting a token.
+
+</En>
+<Ur>
+
+```text
+import secrets
+
+class MetadataService:
+    """IMDSv1 answers any GET. IMDSv2 first needs a PUT with a special header to get a session token."""
+    def __init__(self, v2_required):
+        self.v2, self.tokens = v2_required, set()
+    def handle(self, method, path, headers):
+        if method == "PUT" and path == "/latest/api/token" and "X-aws-ec2-metadata-token-ttl-seconds" in headers:
+            t = secrets.token_hex(8); self.tokens.add(t); return 200, t
+        if method == "GET" and path.startswith("/latest/meta-data/"):
+            if self.v2 and headers.get("X-aws-ec2-metadata-token") not in self.tokens:
+                return 401, "token required"
+            return 200, "EXAMPLE_KEY_ID / acme_test_secret_do_not_use"
+        return 405, "not allowed"
+
+def ssrf_fetch(service, url_path):
+    # a typical SSRF bug: the attacker controls the URL, but the app only does plain GETs with its own headers
+    return service.handle("GET", url_path, {"User-Agent": "preview-bot"})
+
+for label, v2 in (("IMDSv1", False), ("IMDSv2 required", True)):
+    svc = MetadataService(v2)
+    status, body = ssrf_fetch(svc, "/latest/meta-data/iam/security-credentials/web-role")
+    print(f"{label:<16} SSRF GET -> {status} {body}")
+
+svc = MetadataService(True)                                   # the instance's own SDK still works
+token = svc.handle("PUT", "/latest/api/token", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})[1]
+print("legitimate SDK with token ->", svc.handle("GET", "/latest/meta-data/iam/security-credentials/web-role",
+                                                {"X-aws-ec2-metadata-token": token})[0])
+
+# IMDSv1           SSRF GET -> 200 EXAMPLE_KEY_ID / acme_test_secret_do_not_use
+# IMDSv2 required  SSRF GET -> 401 token required
+# legitimate SDK with token -> 200
+```
+
+PUT response ki hop limit 1 rakhna ek network hop door containers aur proxies ko bhi token lene se rokta.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="An egress proxy for application servers">
+
+<Tr>
+<En>
+Send all of an application's outbound requests through a proxy that forwards only to an allow-list of domains the app genuinely needs (a payment API, a chat webhook, an image CDN). Show which requests are forwarded and which are blocked, and raise an alert for every blocked attempt.
+</En>
+<Ur>
+Application ki tamam bahar jane wali requests aise proxy se bhejein jo sirf un domains ki allow-list tak aage bheje jo app ko waqai chahiyen (payment API, chat webhook, image CDN). Dikhayen kaun si requests aage gayin aur kaun si block huin, aur har blocked koshish par alert uthayen.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from urllib.parse import urlsplit
+
+EGRESS_ALLOW = {"api.stripe.com", "hooks.slack.com", "images.acme-cdn.example"}   # what the app really needs
+alerts = []
+
+def egress_proxy(app, url):
+    host = urlsplit(url).hostname or ""
+    if host in EGRESS_ALLOW:
+        return "forwarded"
+    alerts.append(f"{app} tried {host}")
+    return "403 blocked by egress proxy"
+
+requests = [("web", "https://api.stripe.com/v1/charges"), ("web", "https://images.acme-cdn.example/cat.png"),
+            ("web", "http://169.254.169.254/latest/meta-data/"), ("web", "http://10.0.3.20:5432/"),
+            ("web", "https://paste.example/upload"), ("worker", "https://hooks.slack.com/services/T0/B0/X")]
+for app, url in requests:
+    print(f"{app:<7} {url:<46} {egress_proxy(app, url)}")
+print("alerts:", len(alerts))
+for a in alerts:
+    print("  " + a)
+
+# web     https://api.stripe.com/v1/charges              forwarded
+# web     https://images.acme-cdn.example/cat.png        forwarded
+# web     http://169.254.169.254/latest/meta-data/       403 blocked by egress proxy
+# web     http://10.0.3.20:5432/                         403 blocked by egress proxy
+# web     https://paste.example/upload                   403 blocked by egress proxy
+# worker  https://hooks.slack.com/services/T0/B0/X       forwarded
+# alerts: 3
+#   web tried 169.254.169.254
+#   web tried 10.0.3.20
+#   web tried paste.example
+```
+
+Blocked attempts from a web server to the metadata address, a database or a paste site are strong signals that an SSRF or a compromise is being exploited, so route these alerts to someone who acts on them.
+
+</En>
+<Ur>
+
+```text
+from urllib.parse import urlsplit
+
+EGRESS_ALLOW = {"api.stripe.com", "hooks.slack.com", "images.acme-cdn.example"}   # what the app really needs
+alerts = []
+
+def egress_proxy(app, url):
+    host = urlsplit(url).hostname or ""
+    if host in EGRESS_ALLOW:
+        return "forwarded"
+    alerts.append(f"{app} tried {host}")
+    return "403 blocked by egress proxy"
+
+requests = [("web", "https://api.stripe.com/v1/charges"), ("web", "https://images.acme-cdn.example/cat.png"),
+            ("web", "http://169.254.169.254/latest/meta-data/"), ("web", "http://10.0.3.20:5432/"),
+            ("web", "https://paste.example/upload"), ("worker", "https://hooks.slack.com/services/T0/B0/X")]
+for app, url in requests:
+    print(f"{app:<7} {url:<46} {egress_proxy(app, url)}")
+print("alerts:", len(alerts))
+for a in alerts:
+    print("  " + a)
+
+# web     https://api.stripe.com/v1/charges              forwarded
+# web     https://images.acme-cdn.example/cat.png        forwarded
+# web     http://169.254.169.254/latest/meta-data/       403 blocked by egress proxy
+# web     http://10.0.3.20:5432/                         403 blocked by egress proxy
+# web     https://paste.example/upload                   403 blocked by egress proxy
+# worker  https://hooks.slack.com/services/T0/B0/X       forwarded
+# alerts: 3
+#   web tried 169.254.169.254
+#   web tried 10.0.3.20
+#   web tried paste.example
+```
+
+Web server se metadata address, database ya paste site ki roki gayi koshishen mazboot ishare hain ke SSRF ya compromise istemal ho raha, isliye ye alerts aise shakhs tak bhejein jo in par amal kare.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What makes SSRF dangerous?">
+<Option>It slows down the server</Option>
+<Option correct>The server makes requests from inside the network, where the attacker can't reach</Option>
+<Option>It deletes the user's cookies</Option>
+<Explanation>The attacker borrows the server's network position and trust.</Explanation>
+</Question>
+<Question q="Why does a blocklist for 127.0.0.1 fail?">
+<Option>It's too slow</Option>
+<Option correct>The same address can be written as 2130706433, 0x7f.1 or ::ffff:127.0.0.1, or reached by redirect</Option>
+<Option>127.0.0.1 is public</Option>
+<Explanation>Check where the connection goes, not the URL text.</Explanation>
+</Question>
+<Question q="What is the strongest defence when the destinations are known?">
+<Option>A blocklist</Option>
+<Option correct>An exact allow-list of origins with redirects disabled</Option>
+<Option>A longer timeout</Option>
+<Explanation>Anything not listed is refused.</Explanation>
+</Question>
+<Question q="How does DNS rebinding bypass a check?">
+<Option>It encrypts the request</Option>
+<Option correct>The name resolves to a public IP when checked and a private one when fetched</Option>
+<Option>It changes the scheme</Option>
+<Explanation>Connect to the exact IP you validated.</Explanation>
+</Question>
+<Question q="How does IMDSv2 help against SSRF?">
+<Option>It encrypts credentials</Option>
+<Option correct>Credentials require a token obtained with a PUT, which simple GET-based SSRF can't send</Option>
+<Option>It moves metadata to the internet</Option>
+<Explanation>Most SSRF bugs can only make GET requests.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- SSRF turns any server-side URL fetch into a way to reach internal systems and cloud metadata.
+- String blocklists fail against encodings, redirects and DNS tricks.
+- Prefer exact origin allow-lists with redirects disabled.
+- Otherwise resolve, require public addresses, connect to the checked IP, allow only http and https.
+- Harden metadata (IMDSv2), keep roles minimal, isolate fetchers and filter egress.
+
+</En>
+<Ur>
+
+- SSRF server ki har URL fetch ko andaruni systems aur cloud metadata tak pohanchne ka raasta bana deta.
+- String blocklists encodings, redirects aur DNS chaalon ke khilaf nakam hoti hain.
+- Redirects band kar ke bilkul durust origin allow-lists ko tarjeeh dein.
+- Warna resolve karein, public addresses lazmi karein, check kiye IP par connect karein, sirf http aur https.
+- Metadata mazboot karein (IMDSv2), roles kam se kam rakhein, fetchers alag karein aur egress filter karein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about SSRF">
+
+**Blind SSRF.** When the response isn't shown, testers detect SSRF through an out-of-band callback to a server they control, or timing differences; impact can still be large (internal actions, port scanning).
+
+**Other clouds.** GCP requires a `Metadata-Flavor: Google` header and Azure a `Metadata: true` header, which stop the simplest SSRF; still apply network controls.
+
+**Library pitfalls.** URL parsers in different libraries disagree on odd inputs (backslashes, `@` signs, unicode), so validate with the same parsed result you fetch with.
+
+**Isolation.** Run fetchers in a separate container or function with no route to internal networks, and only the minimal outbound access.
+
+**Testing.** In authorised tests, use a collaborator or callback server you control to confirm requests, and avoid touching real internal services beyond proof.
+
+</DeepDive>
+
+<DeepDive title="Real world: the firewall that let the server ask">
+
+A company ran a web application behind a misconfigured web application firewall on a cloud instance with IMDSv1 enabled. The firewall could be made to forward requests to arbitrary hosts, including `169.254.169.254`. Through it, an attacker retrieved temporary credentials for the instance's role.
+
+The role had permission to list and read storage buckets far beyond what the firewall needed, and data on over 100 million customers was copied.
+
+The lessons the industry took:
+
+1. Require IMDSv2 on every instance, which cloud providers later made a default for new launches.
+2. Give each workload a role limited to exactly what it needs.
+3. Alert when instance credentials are used from outside the instance.
+4. Treat every component that makes outbound requests, including security appliances, as an SSRF risk.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Find every fetch**: search code for HTTP clients, renderers, XML parsers and webhook senders.
+- **Allow-list first**, validate resolved addresses second, never rely on blocklists.
+- **No redirects, short timeouts, size limits**, and don't return raw responses.
+- **Defence in depth**: IMDSv2, minimal roles, isolated fetchers and egress filtering.
+- **Detect**: alert on outbound requests to metadata, private ranges and unexpected domains.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is SSRF?">
+Server-side request forgery is a vulnerability where an attacker makes the server send requests to a destination of the attacker's choosing, typically internal services, localhost or cloud metadata endpoints that the attacker can't reach directly.
+</QA>
+
+<QA q="Why is the cloud metadata endpoint a common SSRF target?">
+It's reachable from the instance at a link-local address and, in older configurations, returns temporary credentials for the instance's role to any GET request, so an SSRF can turn into cloud account access.
+</QA>
+
+<QA q="How would you prevent SSRF in a webhook feature?">
+Allow only https, resolve the hostname, reject any non-public address including IPv4-mapped forms, connect to the validated IP, disable redirects, set short timeouts and size limits, send through an egress proxy, and run the sender in an isolated network.
+</QA>
+
+<QA q="What is DNS rebinding in the context of SSRF?">
+An attacker-controlled domain returns a public IP when the application validates it and a private IP when the application later connects, bypassing the check. Pinning the connection to the validated IP prevents it.
+</QA>
+
+<QA q="What is blind SSRF and how do you detect it?">
+SSRF where the server makes the request but the response isn't returned to the attacker. It's detected through out-of-band interactions, such as the server contacting a tester-controlled callback domain, or through timing and error differences.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="SSRF">Forcing a server to make attacker-chosen requests.</Term>
+  <Term name="Blind SSRF">SSRF without visible responses.</Term>
+  <Term name="Metadata service">Cloud instance information endpoint.</Term>
+  <Term name="IMDSv2">Token-based AWS metadata protection.</Term>
+  <Term name="Allow-list">Permitted destinations only.</Term>
+  <Term name="Blocklist">Forbidden destinations list.</Term>
+  <Term name="Alternate IP encoding">Non-standard address notations.</Term>
+  <Term name="IPv4-mapped address">IPv4 inside IPv6 notation.</Term>
+  <Term name="Open redirect">Endpoint redirecting to any URL.</Term>
+  <Term name="DNS rebinding">Changing resolution between check and use.</Term>
+  <Term name="Link-local address">169.254.0.0/16 local-only range.</Term>
+  <Term name="Egress filtering">Restricting outbound connections.</Term>
+  <Term name="Webhook">Server-to-server callback to a URL.</Term>
+  <Term name="Out-of-band detection">Confirming requests via a callback server.</Term>
+  <Term name="URL parser confusion">Libraries interpreting URLs differently.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add size limits and a 3-second timeout to the allow-list endpoint and test a slow host.
+2. Make the validator connect to the pinned IP with httpx while keeping the Host header.
+3. Find every outbound HTTP call in one of your projects and classify each as allow-list or user URL.
+4. Try PortSwigger Web Security Academy's SSRF labs.
+5. Enable IMDSv2-only on a test cloud instance and confirm the SDK still works.
+
+</DeepDive>
+
+Next: **Authentication and Session Attacks**: how logins and sessions are attacked, and how to make them hold.
