@@ -1,0 +1,936 @@
+---
+title: "Authentication and Session Attacks"
+summary: "Once a user logs in, the session token is as good as their password, and password resets are a second way in, so attackers go after both. Learn from zero credential stuffing and password spraying, user enumeration, session hijacking, predictable session IDs, session fixation, logout that doesn't end the session, weak cookie flags, and flawed password reset flows with guessable, reusable or never-expiring tokens and links built from the Host header. Then test a weak and a strong login in your own app: sequential session IDs, a planted session that becomes the victim's logged-in session, a stolen cookie that still works after logout, and missing flags, all fixed by random IDs, rotation on login, server-side logout and secure flags. Next break a weak reset flow with a computed token reused a month later, and see a strong one stay single-use, hashed and short-lived. Includes rate limits against stuffing and spraying and signed cookies. Verified with FastAPI and Python 3.13."
+level: intermediate
+minutes: 40
+prerequisites: ["Burp Suite Fundamentals", "Sessions and Cookies", "MFA and Phishing-Resistant Authentication"]
+tags: ["security", "web security", "authentication", "sessions", "OWASP"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+**Authentication** proves who a user is; the **session** remembers it afterwards, usually through a **session ID** in a cookie or a token in a header. Both are attacked. Against the login itself, attackers use **credential stuffing** (trying username and password pairs leaked from other sites, because people reuse passwords), **password spraying** (one common password against many accounts, to avoid lockouts) and **user enumeration** (learning which accounts exist from different error messages, response sizes or timing). Against the session, the goal is to obtain a valid session ID: **predictable IDs** (sequential numbers, timestamps) can be guessed; **session fixation** plants an ID the attacker knows in the victim's browser before login, and works if the app keeps the same ID after login; **session hijacking** steals an ID through XSS (if the cookie isn't **HttpOnly**), over plain HTTP (if it isn't **Secure**), or from logs and URLs; and if **logout** only deletes the cookie in the browser, a stolen copy keeps working on the server. **Password reset** is a second login path and often weaker: guessable tokens, tokens that never expire or work many times, reset links built from the request's **Host** header (so the email points to the attacker's site), and messages that reveal whether an email is registered. The defences are well known: MFA, rate limits per account and per IP, identical error responses, **long random** session IDs, a **new ID at login**, **server-side** session invalidation, cookie flags, and reset tokens that are random, **hashed** on the server, **single-use** and **short-lived**, with links built from a fixed base URL.
+</En>
+<Ur>
+**Authentication** sabit karti ke user kaun hai; **session** baad me ise yaad rakhta, aam tor par cookie me **session ID** ya header me token ke zariye. Dono par hamla hota. Khud login ke khilaf hamla awar **credential stuffing** (doosri sites se leak hue username aur password jore aazmana, kyunke log passwords dobara istemal karte), **password spraying** (lockouts se bachne ke liye bohat se accounts par ek aam password) aur **user enumeration** (mukhtalif error messages, response size ya timing se seekhna ke kaun se accounts mojood hain) istemal karte. Session ke khilaf maqsad durust session ID hasil karna hai: **andaza lagne wali IDs** (silsilewar numbers, timestamps) guess ho sakti; **session fixation** login se pehle victim ke browser me hamla awar ki jaani ID lagata, aur kaam karta agar app login ke baad wahi ID rakhe; **session hijacking** ID chori karta XSS se (agar cookie **HttpOnly** na ho), saade HTTP par (agar **Secure** na ho), ya logs aur URLs se; aur agar **logout** sirf browser me cookie mitaye, to chori copy server par chalti rehti. **Password reset** login ka doosra raasta aur aksar kamzor hai: andaza lagne wale tokens, kabhi expire na hone ya kai dafa chalne wale tokens, request ke **Host** header se bane reset links (taa ke email hamla awar ki site ki taraf ishara kare), aur aise paigham jo batayen ke email registered hai ya nahi. Difa jaane pehchane hain: MFA, har account aur har IP par rate limits, ek jaise error responses, **lambi random** session IDs, **login par nayi ID**, **server side** session khatam karna, cookie flags, aur reset tokens jo random, server par **hashed**, **ek dafa ke** aur **thori der ke** hon, aur links tay base URL se banein.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Attack | How it works | Defence |
+| --- | --- | --- |
+| **Credential stuffing** | leaked pairs from other sites | MFA, breached-password checks, rate limits, bot detection |
+| **Password spraying** | one common password, many accounts | per-account limits, banned-password lists, MFA |
+| **User enumeration** | different responses for real accounts | identical responses and timing |
+| **Predictable session IDs** | guess the next ID | 128+ bits from a secure random generator |
+| **Session fixation** | attacker-known ID survives login | issue a new ID at login |
+| **Session hijacking** | steal the cookie (XSS, HTTP, logs) | HttpOnly, Secure, SameSite, short lifetime |
+| **Logout that doesn't log out** | stolen ID still valid | delete the session on the server |
+| **Weak password reset** | guessable, reusable, eternal tokens; Host header links | random, hashed, single-use, 15-minute tokens; fixed base URL |
+
+</En>
+<Ur>
+
+| Hamla | Kaise chalta | Difa |
+| --- | --- | --- |
+| **Credential stuffing** | doosri sites ke leak jore | MFA, leak hue password checks, rate limits, bot detection |
+| **Password spraying** | ek aam password, bohat se accounts | har account ki hadd, mana passwords ki list, MFA |
+| **User enumeration** | asal accounts ke liye mukhtalif jawab | ek jaise jawab aur timing |
+| **Andaza lagne wali session IDs** | agli ID guess karna | mehfooz random generator se 128+ bits |
+| **Session fixation** | hamla awar ki jaani ID login ke baad bhi | login par nayi ID |
+| **Session hijacking** | cookie chori (XSS, HTTP, logs) | HttpOnly, Secure, SameSite, chhoti muddat |
+| **Logout jo logout na kare** | chori ID ab bhi durust | server par session delete |
+| **Kamzor password reset** | andaze wale, dobara chalne wale, hamesha ke tokens; Host header links | random, hashed, ek dafa ke, 15 minute ke tokens; tay base URL |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Account takeover through stolen or reused credentials is one of the most common attacks on web apps.
+- A stolen session skips the password and MFA entirely.
+- Reset flows are often written once, tested lightly and rarely reviewed.
+
+</En>
+<Ur>
+
+- Chori ya dobara istemal hone wale credentials se account takeover web apps par sab se aam hamlon me se hai.
+- Chori session password aur MFA ko poori tarah chhor deta.
+- Reset flows aksar ek dafa likhe, halke test kiye aur kam hi review hote hain.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Design decision | Choose |
+| --- | --- |
+| Session storage | server-side sessions with random IDs, or short-lived signed tokens with revocation |
+| Login success | rotate the session ID, record the device, notify on new devices |
+| Logout and password change | invalidate the session (and all sessions after a password change) |
+| Failed logins | same message, same timing, limits per account and per IP, CAPTCHA or delay after a threshold |
+| Password reset | random 256-bit token, store only its hash, single use, expire in 15 to 60 minutes |
+| Sensitive actions | re-authenticate or step up MFA |
+
+</En>
+<Ur>
+
+| Design faisla | Chunein |
+| --- | --- |
+| Session storage | random IDs wale server-side sessions, ya revocation ke saath chhote signed tokens |
+| Login kamyab | session ID badlein, device record karein, naye devices par ittila |
+| Logout aur password tabdeeli | session khatam (password tabdeeli ke baad tamam sessions) |
+| Nakam logins | wahi paigham, wahi timing, har account aur IP ki hadd, threshold ke baad CAPTCHA ya der |
+| Password reset | random 256-bit token, sirf us ka hash rakhein, ek dafa, 15 se 60 minute me expire |
+| Hassas kaam | dobara authenticate ya MFA step up |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+login ok   -> delete old session, sid = secrets.token_urlsafe(32), store sid -> user
+              Set-Cookie: sid=...; HttpOnly; Secure; SameSite=Lax; Path=/
+logout     -> delete the server-side session, then clear the cookie
+reset      -> token = secrets.token_urlsafe(32); store sha256(token) with expiry (15 min)
+              email https://<configured host>/reset?token=...; on use: pop the hash, check expiry
+```
+
+</En>
+<Ur>
+
+```text
+login ok   -> delete old session, sid = secrets.token_urlsafe(32), store sid -> user
+              Set-Cookie: sid=...; HttpOnly; Secure; SameSite=Lax; Path=/
+logout     -> delete the server-side session, then clear the cookie
+reset      -> token = secrets.token_urlsafe(32); store sha256(token) with expiry (15 min)
+              email https://<configured host>/reset?token=...; on use: pop the hash, check expiry
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a hotel and its room key cards**.
+
+- **Logging in** is checking in at the desk with ID. The **key card** is the session: whoever holds it gets into the room, no ID asked.
+- If cards are numbered 1001, 1002, 1003, a guest can guess the next room's card (**predictable IDs**).
+- If a stranger hands you a card at the door "for your room" and the desk activates **that same card** when you check in, the stranger can use their copy (**session fixation**). The desk should always cut a **new** card at check-in.
+- If checking out only means you drop your card in a box, but the lock still opens for it, a copied card keeps working (**logout without server-side invalidation**).
+- A **lost-key** procedure is the password reset: it must be as careful as check-in, or anyone who knows your name gets a new key.
+
+</En>
+<Ur>
+
+**Hotel aur us ke room key cards** socheyn.
+
+- **Login** desk par ID ke saath check-in hai. **Key card** session hai: jo use rakhe woh kamre me ja sakta, koi ID nahi maangi jati.
+- Agar cards 1001, 1002, 1003 numbered hon, mehman agle kamre ka card guess kar sakta (**andaza lagne wali IDs**).
+- Agar ajnabi darwaze par aap ko "aap ke kamre ka" card de aur desk check-in par **wahi card** chalu kar de, to ajnabi apni copy istemal kar sakta (**session fixation**). Desk ko check-in par hamesha **naya** card banana chahiye.
+- Agar check-out ka matlab sirf card dabbe me daalna ho, lekin taala ab bhi us ke liye khulta ho, to copy kiya card chalta rehta (**server side khatam kiye baghair logout**).
+- **Gum chabi** ka tareeqa password reset hai: ise check-in jitna ehtiyat wala hona chahiye, warna jo aap ka naam jaane use nayi chabi mil jaye.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Session ID** | Random value linking requests to a login | `sid` cookie |
+| **Credential stuffing** | Trying leaked username and password pairs | breach lists |
+| **Password spraying** | One password against many accounts | Summer2026! |
+| **User enumeration** | Discovering which accounts exist | "no account with that email" |
+| **Session fixation** | Forcing a known ID onto the victim | planted cookie |
+| **Session hijacking** | Using a stolen session ID | cookie from XSS |
+| **Session rotation** | New ID at login or privilege change | strong login |
+| **HttpOnly** | Cookie flag hiding it from JavaScript | stops XSS theft |
+| **Secure** | Cookie flag: HTTPS only | stops sniffing |
+| **SameSite** | Limits cross-site sending of a cookie | Lax, Strict |
+| **Reset token** | One-time secret in a reset link | 256-bit random |
+| **Host header poisoning** | Abusing the Host header to build links | reset link to evil.example |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Session ID** | Requests ko login se jorne wali random value | `sid` cookie |
+| **Credential stuffing** | Leak hue username aur password jore aazmana | breach lists |
+| **Password spraying** | Bohat se accounts par ek password | Summer2026! |
+| **User enumeration** | Kaun se accounts mojood, dhoondna | "is email ka koi account nahi" |
+| **Session fixation** | Victim par jaani ID zabardasti lagana | lagayi gayi cookie |
+| **Session hijacking** | Chori session ID istemal karna | XSS se cookie |
+| **Session rotation** | Login ya ikhtiyar badalne par nayi ID | strong login |
+| **HttpOnly** | Cookie ko JavaScript se chhupane wala flag | XSS chori rokta |
+| **Secure** | Cookie flag: sirf HTTPS | sniffing rokta |
+| **SameSite** | Cookie ka cross-site bhejna mehdood | Lax, Strict |
+| **Reset token** | Reset link me ek dafa ka secret | 256-bit random |
+| **Host header poisoning** | Links banane ke liye Host header ka ghalat istemal | evil.example ka reset link |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Tr>
+<En>
+Both apps here are written for this lesson and tested in-process with FastAPI's test client, using our own test accounts. Use these techniques only on applications you own or are authorised to test.
+</En>
+<Ur>
+Yahan dono apps is lesson ke liye likhi gayin aur FastAPI ke test client se process ke andar, apne test accounts ke saath test hoti hain. Ye techniques sirf un applications par istemal karein jo aap ki hon ya jinhe test karne ki ijazat ho.
+</Ur>
+</Tr>
+
+<Walkthrough>
+
+<Step title="Weak and strong sessions: IDs, fixation, logout and flags">
+
+<Tr>
+<En>
+`sessions_app.py` has the same endpoints under `/weak` and `/strong`. The weak version issues **sequential** session IDs, **keeps** the anonymous session ID after login, only **clears the cookie** at logout, and sets no security flags. The strong version uses `secrets.token_urlsafe(32)`, **issues a new ID** at login, **deletes the session on the server** at logout, and sets HttpOnly, Secure and SameSite. `test_sessions.py` checks four things for each: whether IDs are guessable, whether a planted ID becomes the victim's logged-in session, whether a copied cookie works after logout, and which cookie flags are set.
+</En>
+<Ur>
+`sessions_app.py` me `/weak` aur `/strong` ke neeche wahi endpoints hain. Weak version **silsilewar** session IDs deta, login ke baad anonymous session ID **rakhta**, logout par sirf **cookie mitata**, aur koi security flags nahi lagata. Strong version `secrets.token_urlsafe(32)` istemal karta, login par **nayi ID** deta, logout par **server par session delete** karta, aur HttpOnly, Secure aur SameSite lagata. `test_sessions.py` har ek ke liye chaar cheezen check karti: kya IDs guess ho sakti, kya lagayi gayi ID victim ka logged-in session ban jati, kya copy ki cookie logout ke baad chalti, aur kaun se cookie flags lage hain.
+</Ur>
+</Tr>
+
+```bash
+export UV_EXCLUDE_NEWER=2025-06-01T00:00:00Z
+uv venv -q --python 3.13 .venv && uv pip install -q --python .venv "fastapi==0.115.12" "httpx==0.28.1" "python-multipart==0.0.20"
+cat > sessions_app.py <<'EOF'
+# Two login implementations in one test app: "weak" and "strong", for our own testing only
+import itertools, secrets
+from fastapi import FastAPI, Form, HTTPException, Request, Response
+
+USERS = {"alice": "Tram-Lantern-42", "bob": "Velvet-Harbor-7x"}
+app = FastAPI()
+weak_sessions, strong_sessions = {}, {}
+counter = itertools.count(1000)
+
+def cookie_opts(strong):
+    return dict(httponly=True, secure=True, samesite="lax") if strong else {}
+
+@app.get("/{mode}/start")                       # visiting the site creates an anonymous session
+def start(mode: str, response: Response):
+    sid = f"s{next(counter)}" if mode == "weak" else secrets.token_urlsafe(32)
+    (weak_sessions if mode == "weak" else strong_sessions)[sid] = None
+    response.set_cookie("sid", sid, **cookie_opts(mode == "strong"))
+    return {"ok": True}
+
+@app.post("/{mode}/login")
+def login(mode: str, request: Request, response: Response, user: str = Form(...), password: str = Form(...)):
+    store = weak_sessions if mode == "weak" else strong_sessions
+    if USERS.get(user) != password:
+        raise HTTPException(401, "invalid username or password")
+    old = request.cookies.get("sid")
+    if mode == "weak" and old in store:
+        store[old] = user                         # keeps the same session id after login
+        return {"ok": True}
+    store.pop(old, None)                          # strong: throw away the old id, issue a new one
+    sid = secrets.token_urlsafe(32)
+    store[sid] = user
+    response.set_cookie("sid", sid, **cookie_opts(True))
+    return {"ok": True}
+
+@app.get("/{mode}/me")
+def me(mode: str, request: Request):
+    user = (weak_sessions if mode == "weak" else strong_sessions).get(request.cookies.get("sid"))
+    if not user:
+        raise HTTPException(401, "not logged in")
+    return {"user": user}
+
+@app.post("/{mode}/logout")
+def logout(mode: str, request: Request, response: Response):
+    if mode == "strong":
+        strong_sessions.pop(request.cookies.get("sid"), None)   # invalidate on the server
+    response.delete_cookie("sid")                                # weak: only asks the browser to forget it
+    return {"ok": True}
+EOF
+cat > test_sessions.py <<'EOF'
+from fastapi.testclient import TestClient
+from sessions_app import app
+
+def client():
+    return TestClient(app, base_url="https://testserver")     # https, so Secure cookies are sent
+D = "testserver.local"                                        # how the cookie jar names this host
+
+def run(mode):
+    print(f"--- {mode}")
+    # 1. Session IDs: are they guessable?
+    ids = []
+    for _ in range(3):
+        c = client(); c.get(f"/{mode}/start"); ids.append(c.cookies["sid"])
+    if all(len(i) < 12 for i in ids):
+        print("  three new session ids:", ids)
+    else:
+        print(f"  three new session ids: random, {len(ids[0])} chars each, all different: {len(set(ids)) == 3}")
+    # 2. Session fixation: attacker plants a known id in the victim's browser before login
+    attacker = client(); attacker.get(f"/{mode}/start"); planted = attacker.cookies["sid"]
+    victim = client(); victim.cookies.set("sid", planted, domain=D)
+    victim.post(f"/{mode}/login", data={"user": "alice", "password": "Tram-Lantern-42"})
+    r = attacker.get(f"/{mode}/me")
+    print("  attacker reuses the planted id after alice logs in:", r.status_code, r.json())
+    # 3. Logout: does a stolen copy of the cookie still work afterwards?
+    stolen = victim.cookies.get("sid", domain=D)
+    victim.post(f"/{mode}/logout")
+    thief = client(); thief.cookies.set("sid", stolen, domain=D)
+    print("  stolen cookie after alice logged out:", thief.get(f"/{mode}/me").status_code)
+    # 4. Cookie flags
+    c = client(); h = c.get(f"/{mode}/start").headers["set-cookie"]
+    print("  cookie flags:", [f for f in ("HttpOnly", "Secure", "SameSite") if f.lower() in h.lower()] or "none")
+
+run("weak"); run("strong")
+EOF
+.venv/bin/python test_sessions.py
+```
+
+```text output
+--- weak
+  three new session ids: ['s1000', 's1001', 's1002']
+  attacker reuses the planted id after alice logs in: 200 {'user': 'alice'}
+  stolen cookie after alice logged out: 200
+  cookie flags: ['SameSite']
+--- strong
+  three new session ids: random, 43 chars each, all different: True
+  attacker reuses the planted id after alice logs in: 401 {'detail': 'not logged in'}
+  stolen cookie after alice logged out: 401
+  cookie flags: ['HttpOnly', 'Secure', 'SameSite']
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The weak app's IDs were `s1000`, `s1001`, `s1002`: anyone who sees their own ID can guess others'. The strong IDs were 43 random characters (256 bits), which nobody can guess.
+- **Session fixation** worked on the weak app: the attacker started a session, planted its ID in Alice's browser, Alice logged in, and the **attacker's copy** then returned Alice's identity. On the strong app the planted ID was thrown away at login, so the attacker got **401**. Rotating the ID at login closes this completely.
+- After Alice **logged out**, a stolen copy of her cookie still worked on the weak app (**200**), because only her browser forgot it. On the strong app the server deleted the session, so the copy got **401**.
+- The weak cookie had only `SameSite` (added by the framework's default); the strong one had **HttpOnly** (JavaScript can't read it, which limits XSS damage), **Secure** (never sent over plain HTTP) and **SameSite** (not sent on most cross-site requests, which helps against CSRF).
+- Frameworks usually handle all of this when you use their built-in session or login system; custom session code is where these bugs appear.
+
+</En>
+<Ur>
+
+- Weak app ki IDs `s1000`, `s1001`, `s1002` thin: jo apni ID dekhe woh doosron ki guess kar sakta. Strong IDs 43 random characters (256 bits) thin, jinhe koi guess nahi kar sakta.
+- Weak app par **session fixation** chala: hamla awar ne session shuru kiya, us ki ID Alice ke browser me lagayi, Alice ne login kiya, aur phir **hamla awar ki copy** ne Alice ki pehchan lautayi. Strong app par lagayi ID login par phenk di gayi, isliye hamla awar ko **401** mila. Login par ID badalna ise poori tarah band karta.
+- Alice ke **logout** ke baad us ki cookie ki chori copy weak app par ab bhi chali (**200**), kyunke sirf us ke browser ne use bhulaya. Strong app par server ne session delete kiya, isliye copy ko **401** mila.
+- Weak cookie me sirf `SameSite` tha (framework ke default se juda); strong me **HttpOnly** (JavaScript ise nahi parh sakti, jo XSS ka nuqsan mehdood karta), **Secure** (saade HTTP par kabhi nahi jati) aur **SameSite** (zyada tar cross-site requests par nahi jati, jo CSRF me madad karta) tha.
+- Frameworks aam tor par ye sab sambhalte jab aap un ka built-in session ya login system istemal karein; khud likha session code wahin hai jahan ye bugs aate hain.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Password reset: the second login">
+
+<Tr>
+<En>
+`reset_app.py` has a weak and a strong password reset. The weak one says whether an email is registered, builds the token as MD5 of the email and the current time, keeps it forever and allows reuse, and builds the emailed link from the request's **Host** header. The strong one gives the same answer for any email, uses a random token, stores only its **SHA-256 hash** with a 15-minute expiry, deletes it on use, and builds the link from a fixed, configured base URL. `test_reset.py` attacks the weak flow (enumeration, a poisoned link, a computed token, reuse after 30 days) and runs the same checks on the strong one.
+</En>
+<Ur>
+`reset_app.py` me weak aur strong password reset hain. Weak batata ke email registered hai ya nahi, token ko email aur maujooda waqt ka MD5 banata, hamesha rakhta aur dobara istemal ki ijazat deta, aur email kiya link request ke **Host** header se banata. Strong har email ka wahi jawab deta, random token istemal karta, 15 minute expiry ke saath sirf us ka **SHA-256 hash** rakhta, istemal par delete karta, aur link tay, configure kiye base URL se banata. `test_reset.py` weak flow par hamla karti (enumeration, zehreela link, hisaab se nikala token, 30 din baad dobara istemal) aur strong par wahi checks chalati hai.
+</Ur>
+</Tr>
+
+```bash
+cat > reset_app.py <<'EOF'
+# Password reset: a weak and a strong design, tested side by side
+import hashlib, hmac, secrets, time
+from fastapi import FastAPI, Form, HTTPException, Request
+
+app = FastAPI()
+USERS = {"alice@acme.example": {"password": "Tram-Lantern-42"}}
+OUTBOX = []                                        # emails we "sent"
+weak_tokens, strong_tokens = {}, {}
+CLOCK = {"now": 1_800_000_000}
+
+@app.post("/weak/forgot")
+def weak_forgot(request: Request, email: str = Form(...)):
+    if email not in USERS:
+        return {"msg": "no account with that email"}                   # tells attackers who has an account
+    token = hashlib.md5(f"{email}{CLOCK['now']}".encode()).hexdigest()  # predictable from email + time
+    weak_tokens[token] = email                                         # never expires, reusable
+    OUTBOX.append(f"http://{request.headers['host']}/weak/reset?token={token}")  # link built from the Host header
+    return {"msg": "email sent"}
+
+@app.post("/weak/reset")
+def weak_reset(token: str = Form(...), new_password: str = Form(...)):
+    if token not in weak_tokens:
+        raise HTTPException(400, "bad token")
+    USERS[weak_tokens[token]]["password"] = new_password
+    return {"msg": "password changed"}
+
+@app.post("/strong/forgot")
+def strong_forgot(email: str = Form(...)):
+    if email in USERS:
+        token = secrets.token_urlsafe(32)
+        strong_tokens[hashlib.sha256(token.encode()).hexdigest()] = (email, CLOCK["now"] + 900)  # store a hash, 15 min
+        OUTBOX.append(f"https://shop.acme.example/strong/reset?token={token}")   # fixed, configured base URL
+    return {"msg": "if that account exists, an email has been sent"}
+
+@app.post("/strong/reset")
+def strong_reset(token: str = Form(...), new_password: str = Form(...)):
+    entry = strong_tokens.pop(hashlib.sha256(token.encode()).hexdigest(), None)  # single use
+    if not entry or entry[1] < CLOCK["now"]:
+        raise HTTPException(400, "invalid or expired link")
+    USERS[entry[0]]["password"] = new_password
+    return {"msg": "password changed"}               # real apps: also sign out every session here
+EOF
+cat > test_reset.py <<'EOF'
+import hashlib
+from fastapi.testclient import TestClient
+import reset_app as A
+c = TestClient(A.app)
+print("--- weak")
+print("  unknown email:", c.post("/weak/forgot", data={"email": "nobody@acme.example"}).json()["msg"])
+c.post("/weak/forgot", data={"email": "alice@acme.example"}, headers={"host": "evil.example"})
+print("  link in alice's email:", A.OUTBOX[-1].split("?")[0], "(host chosen by the requester)")
+guess = hashlib.md5(f"alice@acme.example{A.CLOCK['now']}".encode()).hexdigest()   # attacker computes it
+print("  attacker's guessed token works:", c.post("/weak/reset", data={"token": guess, "new_password": "x"}).json()["msg"])
+A.CLOCK["now"] += 86400 * 30
+print("  same token 30 days later:", c.post("/weak/reset", data={"token": guess, "new_password": "y"}).json()["msg"])
+
+print("--- strong")
+print("  unknown email:", c.post("/strong/forgot", data={"email": "nobody@acme.example"}).json()["msg"])
+c.post("/strong/forgot", data={"email": "alice@acme.example"}, headers={"host": "evil.example"})
+link = A.OUTBOX[-1]; token = link.split("token=")[1]
+print("  link in alice's email:", link.split("?")[0])
+print("  token stored on the server:", "a SHA-256 hash, not the token" if token not in A.strong_tokens else "the token itself")
+print("  alice uses it:", c.post("/strong/reset", data={"token": token, "new_password": "Quiet-Granite-93"}).json()["msg"])
+print("  used again:", c.post("/strong/reset", data={"token": token, "new_password": "z"}).json()["detail"])
+c.post("/strong/forgot", data={"email": "alice@acme.example"}); late = A.OUTBOX[-1].split("token=")[1]
+A.CLOCK["now"] += 901
+print("  used after 15 minutes:", c.post("/strong/reset", data={"token": late, "new_password": "z"}).json()["detail"])
+EOF
+.venv/bin/python test_reset.py
+```
+
+```text output
+--- weak
+  unknown email: no account with that email
+  link in alice's email: http://evil.example/weak/reset (host chosen by the requester)
+  attacker's guessed token works: password changed
+  same token 30 days later: password changed
+--- strong
+  unknown email: if that account exists, an email has been sent
+  link in alice's email: https://shop.acme.example/strong/reset
+  token stored on the server: a SHA-256 hash, not the token
+  alice uses it: password changed
+  used again: invalid or expired link
+  used after 15 minutes: invalid or expired link
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The weak flow said **"no account with that email"** for an unknown address, so it confirms which emails have accounts. The strong flow gives the same neutral message either way.
+- With a forged `Host: evil.example` header, the weak flow put a link to **evil.example** in Alice's real email. If she clicks it, her valid token goes to the attacker's server. The strong flow ignored the header and used its configured address.
+- The attacker **computed** the weak token from Alice's email and the time, without ever seeing the email, and changed her password. Tokens must come from a secure random generator; anything derived from user data or time can be reproduced.
+- The weak token still worked **30 days later**. The strong token worked **once**: the second use and a token older than 15 minutes were both refused.
+- The strong server stored only the token's **hash**, so a database leak doesn't hand out working reset links. In a real app a successful reset should also **sign out every session** and send a notification email, so a hijacked account is cut off.
+
+</En>
+<Ur>
+
+- Weak flow ne na-maloom address ke liye **"no account with that email"** kaha, isliye ye tasdeeq karta ke kin emails ke accounts hain. Strong flow dono soorton me wahi ghair janibdar paigham deta.
+- Jaali `Host: evil.example` header ke saath weak flow ne Alice ki asal email me **evil.example** ka link daala. Agar woh click kare, us ka durust token hamla awar ke server par chala jata. Strong flow ne header nazar andaaz kar ke apna configure kiya address istemal kiya.
+- Hamla awar ne Alice ki email aur waqt se weak token **hisaab se nikala**, email dekhe baghair, aur us ka password badal diya. Tokens mehfooz random generator se aane chahiyen; user data ya waqt se bani har cheez dobara banayi ja sakti.
+- Weak token **30 din baad** bhi chala. Strong token **ek dafa** chala: doosra istemal aur 15 minute se purana token dono radd hue.
+- Strong server ne sirf token ka **hash** rakha, isliye database leak chalne wale reset links nahi deta. Asal app me kamyab reset ko **har session sign out** bhi karna aur ittila email bhejni chahiye, taa ke hijack hua account kat jaye.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Custom session handling">
+
+```text
+sid = str(user.id) + str(int(time.time()))     # guessable
+keep the pre-login sid after login               # fixation
+logout: response.delete_cookie("sid")           # server still accepts it
+```
+
+</Bad>
+<Good title="Framework sessions, rotated and invalidated">
+
+```text
+sid = secrets.token_urlsafe(32); rotate on login and on privilege change
+store sessions server-side with idle and absolute timeouts
+logout and password change: delete the session(s) on the server
+cookie: HttpOnly; Secure; SameSite=Lax
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Login errors that help attackers">
+
+```text
+404 "user not found"   vs   401 "wrong password"
+no limit on attempts
+```
+
+</Bad>
+<Good title="Same answer, limited attempts, MFA">
+
+```text
+401 "invalid username or password" for both, similar timing (hash even for unknown users)
+limits per account and per IP, breached-password check, MFA for everyone
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Session IDs in URLs**: they leak through logs, browser history and the Referer header.
+- **Very long sessions** with no idle timeout, especially on shared devices.
+- **Reset tokens in logs or analytics** because the reset URL is logged like any other.
+- **"Security questions"** as a recovery method: answers are often public or guessable.
+- **Not notifying users** of password changes, new devices and MFA changes.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **URLs me session IDs**: ye logs, browser history aur Referer header se leak hoti hain.
+- **Bohat lambe sessions** bina idle timeout ke, khaas tor par mushtarka devices par.
+- **Logs ya analytics me reset tokens** kyunke reset URL kisi bhi URL ki tarah log hota.
+- **"Security sawalat"** recovery tareeqe ke taur par: jawab aksar public ya andaza lagne layak hote.
+- **Users ko ittila na dena** password tabdeeli, naye devices aur MFA tabdeeli ki.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Rate limits against stuffing and spraying">
+
+<Tr>
+<En>
+Write a `LoginGuard` that counts failed logins in a sliding five-minute window both **per source IP** (10 allowed) and **per account** (5 allowed). Simulate credential stuffing from one IP across 30 accounts, and password spraying from 30 IPs against one account, and show that each is slowed by a different limit. Then show the account is usable again after the window.
+</En>
+<Ur>
+`LoginGuard` likhein jo paanch minute ki sarakti khirki me nakam logins **har source IP** (10 ki ijazat) aur **har account** (5 ki ijazat) dono par gine. Ek IP se 30 accounts par credential stuffing, aur 30 IPs se ek account par password spraying simulate karein, aur dikhayen ke har ek mukhtalif hadd se dheema hota. Phir dikhayen ke khirki ke baad account dobara qabil-e-istemal hai.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from collections import defaultdict, deque
+
+class LoginGuard:
+    """Slows credential stuffing: limits per account AND per source IP, with a sliding window."""
+    def __init__(self, per_ip=10, per_user=5, window=300):
+        self.per_ip, self.per_user, self.window = per_ip, per_user, window
+        self.ip_fails, self.user_fails = defaultdict(deque), defaultdict(deque)
+    def _recent(self, q, now):
+        while q and now - q[0] >= self.window:
+            q.popleft()
+        return len(q)
+    def allowed(self, ip, user, now):
+        return self._recent(self.ip_fails[ip], now) < self.per_ip and self._recent(self.user_fails[user], now) < self.per_user
+    def failed(self, ip, user, now):
+        self.ip_fails[ip].append(now); self.user_fails[user].append(now)
+
+guard = LoginGuard()
+# Stuffing from one IP: many different usernames, one guess each (leaked email:password pairs)
+blocked = 0
+for i in range(30):
+    user = f"user{i}@acme.example"
+    if guard.allowed("203.0.113.9", user, now=i):
+        guard.failed("203.0.113.9", user, now=i)
+    else:
+        blocked += 1
+print(f"one IP, 30 different accounts: {30 - blocked} attempts allowed, {blocked} blocked")
+# Spraying from many IPs at one account
+blocked = 0
+for i in range(30):
+    ip = f"198.51.100.{i}"
+    if guard.allowed(ip, "alice@acme.example", now=100 + i):
+        guard.failed(ip, "alice@acme.example", now=100 + i)
+    else:
+        blocked += 1
+print(f"30 IPs, one account: {30 - blocked} attempts allowed, {blocked} blocked")
+print("after the window passes, alice can log in again:", guard.allowed("192.0.2.1", "alice@acme.example", now=100 + 29 + 300))
+
+# one IP, 30 different accounts: 10 attempts allowed, 20 blocked
+# 30 IPs, one account: 5 attempts allowed, 25 blocked
+# after the window passes, alice can log in again: True
+```
+
+Large botnets rotate through thousands of IPs and stay under per-IP limits, which is why MFA and checking passwords against breach lists matter more than any rate limit.
+
+</En>
+<Ur>
+
+```text
+from collections import defaultdict, deque
+
+class LoginGuard:
+    """Slows credential stuffing: limits per account AND per source IP, with a sliding window."""
+    def __init__(self, per_ip=10, per_user=5, window=300):
+        self.per_ip, self.per_user, self.window = per_ip, per_user, window
+        self.ip_fails, self.user_fails = defaultdict(deque), defaultdict(deque)
+    def _recent(self, q, now):
+        while q and now - q[0] >= self.window:
+            q.popleft()
+        return len(q)
+    def allowed(self, ip, user, now):
+        return self._recent(self.ip_fails[ip], now) < self.per_ip and self._recent(self.user_fails[user], now) < self.per_user
+    def failed(self, ip, user, now):
+        self.ip_fails[ip].append(now); self.user_fails[user].append(now)
+
+guard = LoginGuard()
+# Stuffing from one IP: many different usernames, one guess each (leaked email:password pairs)
+blocked = 0
+for i in range(30):
+    user = f"user{i}@acme.example"
+    if guard.allowed("203.0.113.9", user, now=i):
+        guard.failed("203.0.113.9", user, now=i)
+    else:
+        blocked += 1
+print(f"one IP, 30 different accounts: {30 - blocked} attempts allowed, {blocked} blocked")
+# Spraying from many IPs at one account
+blocked = 0
+for i in range(30):
+    ip = f"198.51.100.{i}"
+    if guard.allowed(ip, "alice@acme.example", now=100 + i):
+        guard.failed(ip, "alice@acme.example", now=100 + i)
+    else:
+        blocked += 1
+print(f"30 IPs, one account: {30 - blocked} attempts allowed, {blocked} blocked")
+print("after the window passes, alice can log in again:", guard.allowed("192.0.2.1", "alice@acme.example", now=100 + 29 + 300))
+
+# one IP, 30 different accounts: 10 attempts allowed, 20 blocked
+# 30 IPs, one account: 5 attempts allowed, 25 blocked
+# after the window passes, alice can log in again: True
+```
+
+Bare botnets hazaron IPs badalte aur har IP ki hadd se neeche rehte, isi liye MFA aur passwords ko breach lists se check karna kisi bhi rate limit se zyada ahem hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Unsigned versus signed session cookies">
+
+<Tr>
+<En>
+Some apps keep the user and role in a Base64 JSON cookie. Show that a user can edit the role to `admin` in an unsigned cookie and the server believes it, then sign the cookie with an HMAC using a server key and show that the edited version is rejected while the original still works.
+</En>
+<Ur>
+Kuch apps user aur role ko Base64 JSON cookie me rakhti hain. Dikhayen ke user unsigned cookie me role ko `admin` me badal sakta aur server us par yaqeen karta, phir cookie ko server key ke saath HMAC se sign karein aur dikhayen ke badla hua version radd hota jabke asal ab bhi chalta.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+import base64, hashlib, hmac, json, secrets, time
+
+SERVER_KEY = secrets.token_bytes(32)
+
+def unsigned_cookie(user, role):          # what some apps do: base64 JSON, trusted as-is
+    return base64.urlsafe_b64encode(json.dumps({"user": user, "role": role}).encode()).decode()
+
+def read_unsigned(cookie):
+    return json.loads(base64.urlsafe_b64decode(cookie))
+
+def signed_cookie(user, role):
+    payload = base64.urlsafe_b64encode(json.dumps({"user": user, "role": role}).encode()).decode()
+    sig = hmac.new(SERVER_KEY, payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+def read_signed(cookie):
+    payload, sig = cookie.rsplit(".", 1)
+    if not hmac.compare_digest(sig, hmac.new(SERVER_KEY, payload.encode(), hashlib.sha256).hexdigest()):
+        return None
+    return json.loads(base64.urlsafe_b64decode(payload))
+
+def tamper(cookie):                       # what a user can do in their browser or a proxy
+    payload = cookie.split(".")[0]
+    data = json.loads(base64.urlsafe_b64decode(payload)); data["role"] = "admin"
+    new = base64.urlsafe_b64encode(json.dumps(data).encode()).decode()
+    return new + cookie[len(payload):]
+
+c1 = tamper(unsigned_cookie("bob", "member"))
+print("unsigned cookie after editing:", read_unsigned(c1))
+c2 = tamper(signed_cookie("bob", "member"))
+print("signed cookie after editing:  ", read_signed(c2) or "rejected (signature mismatch)")
+print("signed cookie untouched:      ", read_signed(signed_cookie("bob", "member")))
+
+# unsigned cookie after editing: {'user': 'bob', 'role': 'admin'}
+# signed cookie after editing:   rejected (signature mismatch)
+# signed cookie untouched:       {'user': 'bob', 'role': 'member'}
+```
+
+Signing stops tampering but not reading: the role is still visible to the user. Keep sensitive data server-side and put only a random session ID in the cookie when you can.
+
+</En>
+<Ur>
+
+```text
+import base64, hashlib, hmac, json, secrets, time
+
+SERVER_KEY = secrets.token_bytes(32)
+
+def unsigned_cookie(user, role):          # what some apps do: base64 JSON, trusted as-is
+    return base64.urlsafe_b64encode(json.dumps({"user": user, "role": role}).encode()).decode()
+
+def read_unsigned(cookie):
+    return json.loads(base64.urlsafe_b64decode(cookie))
+
+def signed_cookie(user, role):
+    payload = base64.urlsafe_b64encode(json.dumps({"user": user, "role": role}).encode()).decode()
+    sig = hmac.new(SERVER_KEY, payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+def read_signed(cookie):
+    payload, sig = cookie.rsplit(".", 1)
+    if not hmac.compare_digest(sig, hmac.new(SERVER_KEY, payload.encode(), hashlib.sha256).hexdigest()):
+        return None
+    return json.loads(base64.urlsafe_b64decode(payload))
+
+def tamper(cookie):                       # what a user can do in their browser or a proxy
+    payload = cookie.split(".")[0]
+    data = json.loads(base64.urlsafe_b64decode(payload)); data["role"] = "admin"
+    new = base64.urlsafe_b64encode(json.dumps(data).encode()).decode()
+    return new + cookie[len(payload):]
+
+c1 = tamper(unsigned_cookie("bob", "member"))
+print("unsigned cookie after editing:", read_unsigned(c1))
+c2 = tamper(signed_cookie("bob", "member"))
+print("signed cookie after editing:  ", read_signed(c2) or "rejected (signature mismatch)")
+print("signed cookie untouched:      ", read_signed(signed_cookie("bob", "member")))
+
+# unsigned cookie after editing: {'user': 'bob', 'role': 'admin'}
+# signed cookie after editing:   rejected (signature mismatch)
+# signed cookie untouched:       {'user': 'bob', 'role': 'member'}
+```
+
+Signing chherchhar rokta lekin parhna nahi: role ab bhi user ko nazar aata. Jab mumkin ho hassas data server side rakhein aur cookie me sirf random session ID daalein.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What prevents session fixation?">
+<Option>A longer password</Option>
+<Option correct>Issuing a new session ID at login</Option>
+<Option>Setting SameSite</Option>
+<Explanation>The attacker's planted ID becomes useless.</Explanation>
+</Question>
+<Question q="Why must logout delete the session on the server?">
+<Option>To save memory</Option>
+<Option correct>Otherwise a stolen copy of the cookie keeps working</Option>
+<Option>Browsers ignore deleted cookies</Option>
+<Explanation>Clearing the cookie only affects the user's own browser.</Explanation>
+</Question>
+<Question q="Which cookie flag stops JavaScript from reading the session cookie?">
+<Option>Secure</Option>
+<Option correct>HttpOnly</Option>
+<Option>SameSite</Option>
+<Explanation>It limits what XSS can steal.</Explanation>
+</Question>
+<Question q="What is wrong with building a reset link from the request's Host header?">
+<Option>It's slow</Option>
+<Option correct>An attacker can make the email point to their own site and capture the token</Option>
+<Option>Links can't contain hosts</Option>
+<Explanation>Use a fixed, configured base URL.</Explanation>
+</Question>
+<Question q="How does password spraying avoid lockouts?">
+<Option>It uses MFA</Option>
+<Option correct>It tries one common password against many accounts</Option>
+<Option>It guesses session IDs</Option>
+<Explanation>Each account sees only one failed attempt.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- A valid session ID is as good as a password; protect it like one.
+- Long random IDs, a new ID at login, server-side invalidation, and HttpOnly, Secure and SameSite flags.
+- Same responses for unknown users and wrong passwords; limits per account and per IP; MFA.
+- Reset tokens: random, hashed on the server, single-use, short-lived, links from a fixed base URL.
+- After a reset or password change, sign out other sessions and notify the user.
+
+</En>
+<Ur>
+
+- Durust session ID password jitni hi qeemti hai; is ki hifazat bhi waisi karein.
+- Lambi random IDs, login par nayi ID, server side khatam karna, aur HttpOnly, Secure aur SameSite flags.
+- Na-maloom users aur ghalat passwords ke liye wahi jawab; har account aur IP ki hadd; MFA.
+- Reset tokens: random, server par hashed, ek dafa ke, thori der ke, tay base URL se links.
+- Reset ya password tabdeeli ke baad doosre sessions sign out karein aur user ko ittila dein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about authentication and sessions">
+
+**Tokens vs sessions.** JWTs avoid a session store but can't be revoked easily; keep them short-lived with refresh-token rotation, or use server-side sessions for web apps.
+
+**Breached-password checks.** Services such as Have I Been Pwned's range API let you reject known-breached passwords without sending the full hash.
+
+**Device binding.** Techniques like Device Bound Session Credentials tie a session to a key on the device so a copied cookie doesn't work elsewhere.
+
+**Re-authentication.** Ask for the password or MFA again before changing email, password or MFA settings, so a hijacked session can't lock the owner out.
+
+**OWASP ASVS chapters V2 and V3** list detailed authentication and session management requirements.
+
+</DeepDive>
+
+<DeepDive title="Real world: the reset link that came from the attacker">
+
+A SaaS product built password reset links using the Host header of the request. A researcher sent a reset request for a test account with `Host: attacker.example`. The real email from the company arrived with a link to `attacker.example`, containing a valid token.
+
+Combined with the fact that the reset form said "no account found" for unknown emails, an attacker could have confirmed which customers had accounts and then sent them genuine-looking reset emails that delivered their tokens to the attacker.
+
+The fixes:
+
+1. Links built from a configured canonical URL, and the Host header validated against an allow-list.
+2. One neutral message for every reset request.
+3. Tokens stored hashed, valid for 15 minutes and single use; all sessions ended after a reset.
+4. A notification email after any password change.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Use the framework's authentication and session features** rather than custom code.
+- **Treat every way in equally**: login, reset, magic links, OAuth, remember-me and API tokens.
+- **Assume passwords are leaked**: MFA, breached-password checks and anomaly detection.
+- **Make sessions short and revocable**, and revoke them on logout, password change and risk.
+- **Log and alert** on spikes of failed logins, many accounts from one IP and resets for many accounts.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is session fixation and how do you prevent it?">
+An attacker gets the victim to use a session ID the attacker knows, for example by planting a cookie, and the application keeps that ID after the victim logs in, so the attacker shares the session. Prevent it by issuing a new session ID at login and at privilege changes.
+</QA>
+
+<QA q="What's the difference between credential stuffing and password spraying?">
+Credential stuffing tries specific username and password pairs leaked from other breaches. Password spraying tries a few common passwords across many accounts to avoid per-account lockouts. MFA, breached-password checks and rate limits per account and per IP help against both.
+</QA>
+
+<QA q="What makes a password reset flow secure?">
+A cryptographically random token, stored hashed, valid for a short time and only once, delivered via a link built from a fixed base URL, with a neutral message regardless of whether the account exists, rate limiting, and revocation of existing sessions after the reset.
+</QA>
+
+<QA q="Which cookie flags should a session cookie have and why?">
+HttpOnly to prevent JavaScript access, Secure to send it only over HTTPS, and SameSite Lax or Strict to limit cross-site sending. Also a narrow Path and no overly broad Domain.
+</QA>
+
+<QA q="How would you test for user enumeration?">
+Compare responses for an existing and a non-existing account at login, registration and password reset, looking at status codes, messages, response length, headers and timing. Any consistent difference allows enumeration.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Authentication">Proving identity.</Term>
+  <Term name="Session">Server's memory of an authenticated user.</Term>
+  <Term name="Session ID">Random identifier for a session.</Term>
+  <Term name="Credential stuffing">Reusing leaked credentials.</Term>
+  <Term name="Password spraying">Common passwords across many accounts.</Term>
+  <Term name="User enumeration">Discovering valid accounts.</Term>
+  <Term name="Session fixation">Forcing a known session ID on a victim.</Term>
+  <Term name="Session hijacking">Using a stolen session ID.</Term>
+  <Term name="Session rotation">Issuing a new ID at login.</Term>
+  <Term name="HttpOnly">Cookie flag blocking script access.</Term>
+  <Term name="Secure flag">Cookie sent only over HTTPS.</Term>
+  <Term name="SameSite">Cookie cross-site restriction.</Term>
+  <Term name="Reset token">One-time secret for password reset.</Term>
+  <Term name="Host header poisoning">Abusing Host to build links.</Term>
+  <Term name="Signed cookie">Cookie with an integrity check.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add an idle timeout and an absolute timeout to the strong session store.
+2. Make the strong reset also delete all of the user's sessions.
+3. Add a breached-password check to a signup form using a local list of common passwords.
+4. Review your own app's login, logout, reset and remember-me flows against this lesson.
+5. Try the authentication labs on PortSwigger Web Security Academy.
+
+</DeepDive>
+
+Next: **Business Logic Flaws**: bugs where every request is valid but the rules of the business are broken.
