@@ -1,0 +1,864 @@
+---
+title: "Single Sign-On (SAML, OIDC)"
+summary: "Single sign-on lets people log in once at an identity provider and reach many applications, which means one place for MFA, one place to switch access off, and far fewer passwords, as long as every application validates what the identity provider sends. Learn from zero identity providers and service providers, the OpenID Connect authorization code flow with state, nonce and PKCE, ID token validation, SAML assertions with XML signatures, audience and expiry checks, and the classic mistakes. Then run an OIDC flow with RS256 tokens where codes work once, stolen codes fail without the PKCE verifier and tokens for another app or with the wrong nonce are rejected. Next sign SAML assertions with signxml and watch the service provider reject edited roles, unsigned assertions, assertions for another app, expired ones and an attacker's look-alike certificate. Includes exact redirect URI matching and the RFC 7636 PKCE test vector. Verified with PyJWT 2.10, signxml 4.0 and Python 3.13."
+level: intermediate
+minutes: 40
+prerequisites: ["MFA and Phishing-Resistant Authentication", "OAuth 2.0 and OpenID Connect", "JWT"]
+tags: ["security", "identity", "SSO", "SAML", "OIDC", "OAuth"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+**Single sign-on (SSO)** means a user authenticates once, at an **identity provider (IdP)** such as Okta, Entra ID, Google Workspace or Keycloak, and is then let into many applications, called **service providers (SP)** in SAML or **relying parties (RP)** in OpenID Connect. The application never sees the password; instead it receives a **signed statement** from the IdP: "this is Jane, she authenticated at 09:14 with MFA, and this statement is meant for you until 09:19". Two standards dominate. **SAML 2.0** sends an XML **assertion** signed with the IdP's certificate, usually through the browser (enterprise apps). **OpenID Connect (OIDC)**, built on OAuth 2.0, returns a JSON **ID token** (a JWT signed by the IdP) after an **authorization code** exchange, and is the norm for modern web and mobile apps. SSO is a big security win: MFA and conditional access in one place, one switch to disable a leaver everywhere, and fewer passwords to phish or reuse. But all of that depends on each application **validating correctly**: the signature must verify against the IdP's **configured** key, the token or assertion must be **for this app** (audience), **not expired**, from the **right issuer**, and **not replayed** (nonce, one-time codes). OIDC apps also need **state** against CSRF, **PKCE** so a stolen authorization code can't be redeemed, and **exact redirect URI matching**. And because the IdP becomes the key to everything, it must be the best-protected system you have.
+</En>
+<Ur>
+**Single sign-on (SSO)** ka matlab hai user ek dafa **identity provider (IdP)** par authenticate karta, jaise Okta, Entra ID, Google Workspace ya Keycloak, aur phir bohat si applications me jane deta, jinhe SAML me **service providers (SP)** ya OpenID Connect me **relying parties (RP)** kehte hain. Application kabhi password nahi dekhti; is ke bajaye use IdP se **signed bayan** milta: "ye Jane hai, is ne 09:14 par MFA ke saath authenticate kiya, aur ye bayan 09:19 tak tumhare liye hai". Do standards chhaye hue hain. **SAML 2.0** IdP ke certificate se signed XML **assertion** bhejta, aam tor par browser ke zariye (enterprise apps). **OpenID Connect (OIDC)**, OAuth 2.0 par bana, **authorization code** ke tabadle ke baad JSON **ID token** (IdP ka signed JWT) lautata, aur jadeed web aur mobile apps ka mayar hai. SSO bara security faida hai: MFA aur conditional access ek jagah, leaver ko har jagah band karne ka ek switch, aur phish ya dobara istemal hone wale kam passwords. Lekin ye sab har application ke **durust validation** par munhasir hai: signature IdP ki **configure ki gayi** key se tasdeeq ho, token ya assertion **isi app ke liye** ho (audience), **expire na hua** ho, **sahi issuer** se ho, aur **dobara na chalaya gaya** ho (nonce, ek dafa ke codes). OIDC apps ko CSRF ke khilaf **state**, **PKCE** taa ke chori authorization code istemal na ho sake, aur **bilkul durust redirect URI matching** bhi chahiye. Aur kyunke IdP har cheez ki chabi ban jata, ise aap ka sab se zyada mehfooz system hona chahiye.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| | SAML 2.0 | OpenID Connect |
+| --- | --- | --- |
+| Format | XML assertion | JSON ID token (JWT) |
+| Signature | XML Signature with IdP certificate | JWS (RS256, ES256) with keys from JWKS |
+| Typical use | enterprise SaaS, older apps | modern web, mobile, APIs |
+| App is called | service provider (SP) | relying party (RP) / client |
+| Must check | signature, issuer, audience, NotOnOrAfter, InResponseTo, recipient | signature, iss, aud, exp, nonce, plus state and PKCE in the flow |
+| Discovery | metadata XML | `/.well-known/openid-configuration` |
+
+</En>
+<Ur>
+
+| | SAML 2.0 | OpenID Connect |
+| --- | --- | --- |
+| Format | XML assertion | JSON ID token (JWT) |
+| Signature | IdP certificate ke saath XML Signature | JWKS ki keys ke saath JWS (RS256, ES256) |
+| Aam istemal | enterprise SaaS, purani apps | jadeed web, mobile, APIs |
+| App ka naam | service provider (SP) | relying party (RP) / client |
+| Lazmi checks | signature, issuer, audience, NotOnOrAfter, InResponseTo, recipient | signature, iss, aud, exp, nonce, aur flow me state aur PKCE |
+| Discovery | metadata XML | `/.well-known/openid-configuration` |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- One strong login (with phishing-resistant MFA) protects every connected app.
+- Disabling one account at the IdP removes access everywhere SSO is used.
+- Apps stop storing passwords, so a breach of one app doesn't leak credentials for others.
+
+</En>
+<Ur>
+
+- Ek mazboot login (phishing-resistant MFA ke saath) har jure app ki hifazat karta.
+- IdP par ek account band karna har us jagah se access hata deta jahan SSO istemal hota.
+- Apps passwords rakhna chhor deti, isliye ek app ka breach doosron ke credentials leak nahi karta.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Choose |
+| --- | --- |
+| New web or mobile app | OIDC authorization code flow with PKCE |
+| Enterprise SaaS that only offers SAML | SAML with signed assertions, strict audience and time checks |
+| Machine-to-machine API calls | OAuth client credentials (not SSO) |
+| Single-page app | authorization code with PKCE, tokens kept out of long-term storage, or a backend-for-frontend |
+| Internal tools without SSO support | put them behind an identity-aware proxy |
+
+</En>
+<Ur>
+
+| Halat | Chunein |
+| --- | --- |
+| Nayi web ya mobile app | PKCE ke saath OIDC authorization code flow |
+| Enterprise SaaS jo sirf SAML deta | signed assertions, sakht audience aur waqt checks ke saath SAML |
+| Machine se machine API calls | OAuth client credentials (SSO nahi) |
+| Single-page app | PKCE ke saath authorization code, tokens lambe storage se door, ya backend-for-frontend |
+| SSO support ke baghair andaruni tools | inhe identity-aware proxy ke peeche rakhein |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+OIDC authorization code + PKCE
+1. app -> browser -> IdP /authorize?client_id&redirect_uri&state&nonce&code_challenge
+2. user signs in at the IdP (password + MFA)
+3. IdP -> browser -> app /callback?code&state          (app checks state)
+4. app -> IdP /token: code + code_verifier             (server to server)
+5. IdP -> app: ID token (JWT)                           (app checks signature via JWKS, iss, aud, exp, nonce)
+```
+
+</En>
+<Ur>
+
+```text
+OIDC authorization code + PKCE
+1. app -> browser -> IdP /authorize?client_id&redirect_uri&state&nonce&code_challenge
+2. user signs in at the IdP (password + MFA)
+3. IdP -> browser -> app /callback?code&state          (app checks state)
+4. app -> IdP /token: code + code_verifier             (server to server)
+5. IdP -> app: ID token (JWT)                           (app checks signature via JWKS, iss, aud, exp, nonce)
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a conference with one registration desk and many talks**.
+
+- The **registration desk** is the identity provider: it checks your passport once (password and MFA).
+- It gives you a **badge** (assertion or ID token) printed with your name, the event, today's date, and a hologram only the desk can make (the signature).
+- Each **talk room** (application) never sees your passport. The door staff check the hologram against the one they were shown in advance (the configured key), that the badge is for **this** event (audience), and that it's **today's** (expiry).
+- A badge from a different conference, yesterday's badge, or one with a hand-drawn hologram is turned away. And if you're thrown out at registration, every room stops letting you in, because the badges were short-lived.
+
+</En>
+<Ur>
+
+**Ek registration desk aur bohat si talks wali conference** socheyn.
+
+- **Registration desk** identity provider hai: ye aap ka passport ek dafa check karta (password aur MFA).
+- Ye aap ko **badge** (assertion ya ID token) deta jis par aap ka naam, event, aaj ki tareekh, aur aisa hologram chhapa jo sirf desk bana sakta (signature).
+- Har **talk room** (application) aap ka passport kabhi nahi dekhta. Darwaze ka staff hologram ko us se milata jo unhe pehle dikhaya gaya (configure ki gayi key), ke badge **isi** event ka hai (audience), aur **aaj** ka hai (expiry).
+- Doosri conference ka badge, kal ka badge, ya haath se bane hologram wala badge wapas kar diya jata. Aur agar aap ko registration par nikala jaye, to har room andar aane dena band kar deta, kyunke badges thori der ke the.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **IdP** | Identity provider that authenticates users | Okta, Entra ID |
+| **SP / RP** | Application relying on the IdP | the CRM app |
+| **Assertion** | Signed SAML statement about a user | XML with NameID |
+| **ID token** | Signed OIDC statement about a user | JWT with sub, aud |
+| **Issuer (iss)** | Who created the token | https://login.acme.example |
+| **Audience (aud)** | Which app the token is for | crm-app |
+| **Authorization code** | One-time code exchanged for tokens | `?code=...` |
+| **state** | Random value against login CSRF | round-trips unchanged |
+| **nonce** | Random value tying the ID token to this login | stops replay |
+| **PKCE** | Proof that the code redeemer started the login | code_verifier |
+| **JWKS** | IdP's published public keys | `/.well-known/jwks.json` |
+| **Redirect URI** | Where the IdP sends the user back | must match exactly |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **IdP** | Users authenticate karne wala identity provider | Okta, Entra ID |
+| **SP / RP** | IdP par bharosa karne wali application | CRM app |
+| **Assertion** | User ke bare me signed SAML bayan | NameID wala XML |
+| **ID token** | User ke bare me signed OIDC bayan | sub, aud wala JWT |
+| **Issuer (iss)** | Token kis ne banaya | https://login.acme.example |
+| **Audience (aud)** | Token kis app ke liye | crm-app |
+| **Authorization code** | Tokens ke badle ek dafa ka code | `?code=...` |
+| **state** | Login CSRF ke khilaf random value | waisi hi wapas aati |
+| **nonce** | ID token ko is login se jorne wali random value | replay rokti |
+| **PKCE** | Saboot ke code chhurane wale ne hi login shuru kiya | code_verifier |
+| **JWKS** | IdP ki shaya ki gayi public keys | `/.well-known/jwks.json` |
+| **Redirect URI** | IdP user ko kahan wapas bhejta | bilkul milna chahiye |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="An OpenID Connect login with PKCE, and what each check stops">
+
+<Tr>
+<En>
+`oidc_flow.py` runs a small **IdP** and an app called `crm-app` in one process. The IdP signs ID tokens with RS256 and publishes its public key by key ID (`kid`), like a JWKS endpoint. The app starts a login with a random **state**, **nonce** and a **PKCE** challenge, receives a one-time **code** on its redirect URI, exchanges it with its PKCE verifier, and validates the ID token: signature, issuer, audience, required claims and nonce. Then we try to reuse the code, redeem a stolen code without the verifier, use a token issued for another app (`wiki-app`) and use a valid token with the wrong nonce.
+</En>
+<Ur>
+`oidc_flow.py` ek process me chhota **IdP** aur `crm-app` naam ki app chalati hai. IdP RS256 se ID tokens sign karta aur apni public key key ID (`kid`) ke saath shaya karta, JWKS endpoint ki tarah. App random **state**, **nonce** aur **PKCE** challenge ke saath login shuru karti, apne redirect URI par ek dafa ka **code** leti, use apne PKCE verifier ke saath badalti, aur ID token validate karti: signature, issuer, audience, zaroori claims aur nonce. Phir hum code dobara istemal karne, verifier ke baghair chori code chhurane, doosri app (`wiki-app`) ke liye jaari token istemal karne, aur ghalat nonce wala durust token istemal karne ki koshish karte hain.
+</Ur>
+</Tr>
+
+```bash
+export UV_EXCLUDE_NEWER=2025-06-01T00:00:00Z
+uv venv -q --python 3.13 .venv && uv pip install -q --python .venv "pyjwt[crypto]==2.10.1" "cryptography==45.0.3" "signxml==4.0.3" "lxml==5.4.0"
+cat > oidc_flow.py <<'EOF'
+# The OpenID Connect authorization code flow with PKCE, with the IdP and the app in one process.
+import base64, hashlib, json, secrets, time
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+class IdP:                                   # e.g. Okta, Entra ID, Google, Keycloak
+    ISSUER = "https://login.acme.example"
+    def __init__(self):
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.codes = {}
+    def jwks(self):                          # public keys, published at /.well-known/jwks.json
+        return {"kid-1": self.key.public_key()}
+    def authorize(self, client_id, redirect_uri, state, nonce, code_challenge, user):
+        # (the user signs in here, with MFA; the app never sees the password)
+        code = secrets.token_urlsafe(16)
+        self.codes[code] = dict(client_id=client_id, nonce=nonce, challenge=code_challenge, user=user)
+        return f"{redirect_uri}?code={code}&state={state}"
+    def token(self, code, client_id, code_verifier):
+        req = self.codes.pop(code, None)                       # codes work once
+        if not req or req["client_id"] != client_id:
+            return {"error": "invalid_grant"}
+        if b64(hashlib.sha256(code_verifier.encode()).digest()) != req["challenge"]:
+            return {"error": "invalid_grant (PKCE verifier doesn't match)"}
+        now = int(time.time())
+        claims = {"iss": self.ISSUER, "sub": req["user"]["id"], "aud": client_id, "iat": now, "exp": now + 300,
+                  "nonce": req["nonce"], "email": req["user"]["email"]}
+        return {"id_token": jwt.encode(claims, self.key, algorithm="RS256", headers={"kid": "kid-1"})}
+
+def validate_id_token(token, idp, client_id, nonce):
+    kid = jwt.get_unverified_header(token)["kid"]
+    claims = jwt.decode(token, idp.jwks()[kid], algorithms=["RS256"], audience=client_id, issuer=IdP.ISSUER,
+                        options={"require": ["exp", "iat", "sub", "nonce"]})
+    if claims["nonce"] != nonce:
+        raise ValueError("nonce mismatch (replayed or injected token)")
+    return claims
+
+idp = IdP()
+user = {"id": "00u7f3", "email": "jane.cooper@acme.example"}
+
+# 1. The app (client "crm-app") starts login: state for CSRF, nonce for replay, PKCE for code theft
+state, nonce = secrets.token_urlsafe(12), secrets.token_urlsafe(12)
+verifier = secrets.token_urlsafe(48)
+challenge = b64(hashlib.sha256(verifier.encode()).digest())
+redirect = idp.authorize("crm-app", "https://crm.acme.example/callback", state, nonce, challenge, user)
+code = redirect.split("code=")[1].split("&")[0]
+print("redirect back to the app carries a code, not a token:", redirect.startswith("https://crm.acme.example/callback?code="))
+print("state round-trips unchanged:", redirect.endswith(f"state={state}"))
+
+# 2. The app exchanges the code (server to server) and validates the ID token
+tokens = idp.token(code, "crm-app", verifier)
+claims = validate_id_token(tokens["id_token"], idp, "crm-app", nonce)
+print("signed in as:", claims["email"], "| sub:", claims["sub"], "| aud:", claims["aud"])
+print("payload is readable by anyone (signed, not encrypted):", json.loads(base64.urlsafe_b64decode(tokens["id_token"].split(".")[1] + "=="))["email"])
+
+# 3. What the checks stop
+print("same code used twice:            ", idp.token(code, "crm-app", verifier))
+r2 = idp.authorize("crm-app", "https://crm.acme.example/callback", "s2", "n2", challenge, user)
+print("stolen code without the verifier:", idp.token(r2.split("code=")[1].split("&")[0], "crm-app", "guess")["error"])
+r3 = idp.authorize("wiki-app", "https://wiki.acme.example/cb", "s3", nonce, challenge, user)
+wiki_token = idp.token(r3.split("code=")[1].split("&")[0], "wiki-app", verifier)["id_token"]
+for label, tok, n in [("token issued for another app:  ", wiki_token, nonce),
+                      ("valid token, wrong nonce:      ", tokens["id_token"], "other-nonce")]:
+    try:
+        validate_id_token(tok, idp, "crm-app", n); print(label, "accepted")
+    except (jwt.PyJWTError, ValueError) as e:
+        print(label, "rejected:", type(e).__name__, "-", e)
+EOF
+.venv/bin/python oidc_flow.py
+```
+
+```text output
+redirect back to the app carries a code, not a token: True
+state round-trips unchanged: True
+signed in as: jane.cooper@acme.example | sub: 00u7f3 | aud: crm-app
+payload is readable by anyone (signed, not encrypted): jane.cooper@acme.example
+same code used twice:             {'error': 'invalid_grant'}
+stolen code without the verifier: invalid_grant (PKCE verifier doesn't match)
+token issued for another app:   rejected: InvalidAudienceError - Audience doesn't match
+valid token, wrong nonce:       rejected: ValueError - nonce mismatch (replayed or injected token)
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The browser came back with a **code**, not a token, and with the same **state** the app sent. Checking state stops login CSRF, where an attacker tricks a victim's browser into finishing the attacker's login.
+- The app exchanged the code server to server and validated the ID token; Jane was signed in by her stable `sub` identifier. Use `sub` (with `iss`) as the user key, not the email, which can change or be reassigned.
+- The token's payload was **readable** with plain base64: an ID token proves who the user is, it doesn't hide anything.
+- The **same code** couldn't be used twice, and a **stolen code** without the PKCE verifier was refused. Codes travel through the browser and can leak (logs, referrers, malicious apps on a phone); PKCE makes a leaked code worthless because only the app that started the login knows the verifier.
+- A perfectly signed token for **`wiki-app`** was rejected by `crm-app` with `InvalidAudienceError`. Without the audience check, any app that receives a user's token could log in as them to every other app trusting the same IdP.
+- A valid token with the **wrong nonce** was rejected: it wasn't issued for this login attempt, so it may be replayed or injected.
+
+</En>
+<Ur>
+
+- Browser **code** ke saath wapas aaya, token ke saath nahi, aur usi **state** ke saath jo app ne bheja tha. State check karna login CSRF rokta, jahan hamla awar victim ke browser ko dhoke se apna login mukammal karwata.
+- App ne code server se server badla aur ID token validate kiya; Jane apne mustaqil `sub` identifier se sign in hui. User ki pehchan ke liye `sub` (`iss` ke saath) istemal karein, email nahi, jo badal ya kisi aur ko di ja sakti.
+- Token ka payload saade base64 se **parhne layak** tha: ID token sabit karta ke user kaun hai, kuch chhupata nahi.
+- **Wahi code** do dafa istemal nahi ho saka, aur PKCE verifier ke baghair **chori code** radd hua. Codes browser se guzarte aur leak ho sakte (logs, referrers, phone par nuqsan deh apps); PKCE leak hua code bekaar banata kyunke sirf login shuru karne wali app verifier jaanti.
+- **`wiki-app`** ke liye bilkul durust signed token `crm-app` ne `InvalidAudienceError` ke saath radd kiya. Audience check ke baghair, user ka token pane wali koi bhi app usi IdP par bharosa karne wali har doosri app me uski tarah login kar sakti.
+- **Ghalat nonce** wala durust token radd hua: ye is login koshish ke liye jaari nahi hua, isliye shayad dobara chalaya ya ghusaya gaya hai.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="SAML assertions: signatures, audience and time">
+
+<Tr>
+<En>
+`saml_sp.py` creates an IdP key and self-signed certificate, builds SAML assertions (issuer, NameID, audience, expiry and a role attribute) and signs them with **signxml** using RSA-SHA256. The service provider verifies each assertion against the IdP certificate **configured in advance**, then reads the audience, expiry, user and role **only from the signed element** the verifier returns. We test a valid assertion, a role and a user changed in transit, an unsigned assertion, a validly signed one for another app, an expired one, and one signed by an attacker's own certificate with the same name.
+</En>
+<Ur>
+`saml_sp.py` IdP key aur self-signed certificate banati, SAML assertions (issuer, NameID, audience, expiry aur role attribute) banati aur inhe **signxml** se RSA-SHA256 ke saath sign karti hai. Service provider har assertion ko **pehle se configure kiye** IdP certificate se tasdeeq karta, phir audience, expiry, user aur role **sirf us signed element se** parhta jo verifier lautata. Hum durust assertion, raaste me badla role aur user, unsigned assertion, doosri app ke liye durust signed, expired, aur hamla awar ke apne usi naam wale certificate se signed assertion test karte hain.
+</Ur>
+</Tr>
+
+```bash
+cat > saml_sp.py <<'EOF'
+# A SAML 2.0 assertion signed by an IdP and checked by a service provider (SP), using signxml.
+import datetime as dt
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+from lxml import etree
+from signxml import XMLSigner, XMLVerifier
+from signxml.exceptions import InvalidSignature
+
+def make_idp_cert(cn):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + dt.timedelta(days=365))
+            .sign(key, hashes.SHA256()))
+    return key, cert.public_bytes(serialization.Encoding.PEM)
+
+NS = "urn:oasis:names:tc:SAML:2.0:assertion"
+def assertion(user, audience, minutes=5):
+    t = dt.datetime.now(dt.timezone.utc)
+    end = (t + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return etree.fromstring(f'''<saml:Assertion xmlns:saml="{NS}" ID="_a1b2c3" Version="2.0" IssueInstant="{t:%Y-%m-%dT%H:%M:%SZ}">
+  <saml:Issuer>https://login.acme.example</saml:Issuer>
+  <saml:Subject><saml:NameID>{user}</saml:NameID></saml:Subject>
+  <saml:Conditions NotOnOrAfter="{end}"><saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions>
+  <saml:AttributeStatement><saml:Attribute Name="role"><saml:AttributeValue>member</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>
+</saml:Assertion>''')
+
+def sign(xml, key, cert):
+    return XMLSigner(signature_algorithm="rsa-sha256", digest_algorithm="sha256").sign(xml, key=key, cert=cert)
+
+SP_ENTITY = "https://crm.acme.example/saml"
+def sp_accept(xml_bytes, trusted_cert):
+    try:   # verify against the IdP certificate configured on the SP, never one inside the message
+        signed = XMLVerifier().verify(xml_bytes, x509_cert=trusted_cert).signed_xml
+    except InvalidSignature as e:
+        return f"rejected: signature invalid ({type(e).__name__})"
+    except Exception as e:
+        return f"rejected: no usable signature ({type(e).__name__})"
+    # read values ONLY from the signed element that the verifier returned
+    aud = signed.find(f".//{{{NS}}}Audience").text
+    end = dt.datetime.strptime(signed.find(f".//{{{NS}}}Conditions").get("NotOnOrAfter"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    if aud != SP_ENTITY:
+        return f"rejected: audience is {aud}"
+    if dt.datetime.now(dt.timezone.utc) >= end:
+        return "rejected: assertion expired"
+    role = signed.find(f".//{{{NS}}}AttributeValue").text
+    return f"accepted: {signed.find(f'.//{{{NS}}}NameID').text} (role {role})"
+
+idp_key, idp_cert = make_idp_cert("login.acme.example")
+good = etree.tostring(sign(assertion("jane.cooper@acme.example", SP_ENTITY), idp_key, idp_cert))
+print("valid signed assertion:           ", sp_accept(good, idp_cert))
+print("role changed to admin in transit: ", sp_accept(good.replace(b">member<", b">admin<"), idp_cert))
+print("user changed in transit:          ", sp_accept(good.replace(b"jane.cooper", b"lisa.park"), idp_cert))
+print("unsigned assertion:               ", sp_accept(etree.tostring(assertion("lisa.park@acme.example", SP_ENTITY)), idp_cert))
+other = etree.tostring(sign(assertion("jane.cooper@acme.example", "https://wiki.acme.example/saml"), idp_key, idp_cert))
+print("signed, but for another app:      ", sp_accept(other, idp_cert))
+old = etree.tostring(sign(assertion("jane.cooper@acme.example", SP_ENTITY, minutes=-1), idp_key, idp_cert))
+print("signed, but already expired:      ", sp_accept(old, idp_cert))
+evil_key, evil_cert = make_idp_cert("login.acme.example")         # attacker's own key with the same name
+forged = etree.tostring(sign(assertion("ceo@acme.example", SP_ENTITY), evil_key, evil_cert))
+print("signed by an attacker's own cert: ", sp_accept(forged, idp_cert))
+EOF
+.venv/bin/python saml_sp.py
+```
+
+```text output
+valid signed assertion:            accepted: jane.cooper@acme.example (role member)
+role changed to admin in transit:  rejected: signature invalid (InvalidDigest)
+user changed in transit:           rejected: signature invalid (InvalidDigest)
+unsigned assertion:                rejected: no usable signature (InvalidInput)
+signed, but for another app:       rejected: audience is https://wiki.acme.example/saml
+signed, but already expired:       rejected: assertion expired
+signed by an attacker's own cert:  rejected: signature invalid (InvalidSignature)
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The valid assertion was **accepted**, and the SP got Jane's identity and role without ever seeing a password.
+- Changing the role to `admin` or the user to `lisa.park` broke the **digest** in the signature: the signed content no longer matched. Assertions pass through the user's browser, so without a signature check a user could simply edit their own role.
+- An **unsigned** assertion was rejected. Some broken SAML setups accept assertions when the signature is missing, rather than only checking it when present; that alone has led to full authentication bypasses.
+- A correctly signed assertion **for another app** and one that had **expired** were both rejected. Signature alone isn't enough: audience and time checks stop a token meant for a low-value app being replayed against a high-value one, or reused later.
+- The attacker's own certificate with the **same name** failed, because the SP verifies against the specific certificate it was configured with, not whatever certificate is embedded in the message. Trusting the embedded certificate is a classic SAML mistake.
+- Reading values only from the **signed element** returned by the verifier defends against **XML signature wrapping**, where an attacker adds an unsigned assertion next to a signed one and hopes the app reads the wrong one. Use a maintained SAML library and keep it updated; XML parsing has a long history of subtle bugs.
+
+</En>
+<Ur>
+
+- Durust assertion **qubool** hui, aur SP ko password dekhe baghair Jane ki pehchan aur role mila.
+- Role ko `admin` ya user ko `lisa.park` me badalne se signature ka **digest** toot gaya: signed content ab nahi mila. Assertions user ke browser se guzarti hain, isliye signature check ke baghair user apna role khud badal sakta.
+- **Unsigned** assertion radd hui. Kuch tooti SAML setups signature ghayab hone par assertions qubool kar leti, sirf mojood hone par check karti; sirf is ne poore authentication bypass karwaye hain.
+- **Doosri app** ke liye sahi signed assertion aur **expire** hui assertion dono radd huin. Sirf signature kaafi nahi: audience aur waqt checks kam qeemat app ke liye bane token ko zyada qeemat app par ya baad me dobara chalne se rokte.
+- Hamla awar ka **usi naam** wala apna certificate nakam hua, kyunke SP us khaas certificate se tasdeeq karta jis se configure hua, message me lage kisi bhi certificate se nahi. Embedded certificate par bharosa SAML ki mashhoor ghalti hai.
+- Verifier ke lautaye **signed element** se hi values parhna **XML signature wrapping** se bachata, jahan hamla awar signed assertion ke saath unsigned assertion jorta aur umeed karta ke app ghalat wali parhe. Maintained SAML library istemal karein aur update rakhein; XML parsing ke bareek bugs ki lambi tareekh hai.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Decoding the token instead of validating it">
+
+```text
+claims = jwt.decode(id_token, options={"verify_signature": False})
+login(claims["email"])            # no signature, issuer, audience, expiry or nonce check
+```
+
+</Bad>
+<Good title="Full validation against the IdP's published keys">
+
+```text
+key = jwks[jwt.get_unverified_header(id_token)["kid"]]
+claims = jwt.decode(id_token, key, algorithms=["RS256"], audience=CLIENT_ID, issuer=ISSUER)
+assert claims["nonce"] == session["nonce"]
+login(issuer=claims["iss"], subject=claims["sub"])
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Loose redirect URIs">
+
+```text
+Registered redirect: https://crm.acme.example/*
+-> any page on the domain (including an open redirect) can receive authorization codes
+```
+
+</Bad>
+<Good title="Exact, HTTPS redirect URIs">
+
+```text
+Registered redirect: https://crm.acme.example/callback   (exact string match, no wildcards)
+plus PKCE, so a leaked code is useless anyway
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Local passwords left enabled** after moving an app to SSO: they bypass MFA and offboarding.
+- **Long app sessions** that outlive the IdP session, so a disabled user stays logged in for days.
+- **Matching users by email** from an IdP that lets users set their own email.
+- **Implicit flow** (tokens in the URL fragment): deprecated; use authorization code with PKCE.
+- **Weak IdP protection**: the IdP's admin accounts deserve the strongest MFA you have.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **App ko SSO par le jane ke baad local passwords chalu chhorna**: ye MFA aur offboarding ko bypass karte.
+- **Lambe app sessions** jo IdP session se zyada chalein, isliye band user dinon tak logged in rehta.
+- **Email se users milana** aise IdP se jo users ko apni email khud set karne deta.
+- **Implicit flow** (URL fragment me tokens): mutrook; PKCE ke saath authorization code istemal karein.
+- **Kamzor IdP tahaffuz**: IdP ke admin accounts aap ke paas sab se mazboot MFA ke haqdar hain.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Exact redirect URI matching">
+
+<Tr>
+<En>
+Write two redirect URI checks for an app registered with `https://crm.acme.example/callback`: a naive one using prefix matching, and an exact one that also requires HTTPS and no fragment. Test six candidate URIs, including path tricks that lead to an uploaded page or an open redirect, a look-alike path, plain HTTP and an extra query string.
+</En>
+<Ur>
+`https://crm.acme.example/callback` ke saath registered app ke liye do redirect URI checks likhein: prefix matching wala naive, aur bilkul durust wala jo HTTPS aur fragment na hona bhi lazmi kare. Chhe candidate URIs test karein, jin me upload kiye page ya open redirect tak le jane wali path chaalein, milta julta path, saada HTTP aur izafi query string shamil hon.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+from urllib.parse import urlsplit
+
+REGISTERED = ["https://crm.acme.example/callback"]
+
+def naive(uri):                      # a common bug: prefix matching
+    return any(uri.startswith(r) for r in REGISTERED)
+
+def exact(uri):                      # what the OAuth security best practice requires
+    parts = urlsplit(uri)
+    return uri in REGISTERED and parts.scheme == "https" and not parts.fragment
+
+candidates = [
+    "https://crm.acme.example/callback",
+    "https://crm.acme.example/callback/../uploads/attacker-page.html",
+    "https://crm.acme.example/callback/../redirect?to=https://evil.example",
+    "https://crm.acme.example/callbackX",
+    "http://crm.acme.example/callback",
+    "https://crm.acme.example/callback?extra=1",
+]
+print(f"{'redirect_uri':<74} naive  exact")
+for c in candidates:
+    print(f"{c:<74} {'ok' if naive(c) else '-':<6} {'ok' if exact(c) else '-'}")
+print("an accepted attacker-controlled redirect receives the authorization code")
+
+# redirect_uri                                                               naive  exact
+# https://crm.acme.example/callback                                          ok     ok
+# https://crm.acme.example/callback/../uploads/attacker-page.html            ok     -
+# https://crm.acme.example/callback/../redirect?to=https://evil.example      ok     -
+# https://crm.acme.example/callbackX                                         ok     -
+# http://crm.acme.example/callback                                           -      -
+# https://crm.acme.example/callback?extra=1                                  ok     -
+# an accepted attacker-controlled redirect receives the authorization code
+```
+
+</En>
+<Ur>
+
+```text
+from urllib.parse import urlsplit
+
+REGISTERED = ["https://crm.acme.example/callback"]
+
+def naive(uri):                      # a common bug: prefix matching
+    return any(uri.startswith(r) for r in REGISTERED)
+
+def exact(uri):                      # what the OAuth security best practice requires
+    parts = urlsplit(uri)
+    return uri in REGISTERED and parts.scheme == "https" and not parts.fragment
+
+candidates = [
+    "https://crm.acme.example/callback",
+    "https://crm.acme.example/callback/../uploads/attacker-page.html",
+    "https://crm.acme.example/callback/../redirect?to=https://evil.example",
+    "https://crm.acme.example/callbackX",
+    "http://crm.acme.example/callback",
+    "https://crm.acme.example/callback?extra=1",
+]
+print(f"{'redirect_uri':<74} naive  exact")
+for c in candidates:
+    print(f"{c:<74} {'ok' if naive(c) else '-':<6} {'ok' if exact(c) else '-'}")
+print("an accepted attacker-controlled redirect receives the authorization code")
+
+# redirect_uri                                                               naive  exact
+# https://crm.acme.example/callback                                          ok     ok
+# https://crm.acme.example/callback/../uploads/attacker-page.html            ok     -
+# https://crm.acme.example/callback/../redirect?to=https://evil.example      ok     -
+# https://crm.acme.example/callbackX                                         ok     -
+# http://crm.acme.example/callback                                           -      -
+# https://crm.acme.example/callback?extra=1                                  ok     -
+# an accepted attacker-controlled redirect receives the authorization code
+```
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="PKCE with the RFC test vector">
+
+<Tr>
+<En>
+Implement the PKCE `S256` method, check it against the RFC 7636 Appendix B test vector, create a fresh verifier and challenge, and simulate the token endpoint for the real app, an attacker with a stolen code, and the insecure `plain` method.
+</En>
+<Ur>
+PKCE ka `S256` tareeqa banayen, ise RFC 7636 Appendix B ke test vector se check karein, naya verifier aur challenge banayen, aur asal app, chori code wale hamla awar, aur ghair mehfooz `plain` tareeqe ke liye token endpoint simulate karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+import base64, hashlib, secrets
+
+def s256(verifier: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+
+# RFC 7636, Appendix B test vector
+rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+rfc_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+print("RFC 7636 vector:", "OK" if s256(rfc_verifier) == rfc_challenge else "FAIL")
+
+# A new login: the verifier stays in the app, only the challenge goes through the browser
+verifier = secrets.token_urlsafe(64)[:64]
+challenge = s256(verifier)
+print("verifier length:", len(verifier), "| challenge length:", len(challenge))
+print("challenge reveals the verifier?", "no (SHA-256 is one-way)")
+
+def token_endpoint(stored_challenge, presented_verifier, method="S256"):
+    calc = s256(presented_verifier) if method == "S256" else presented_verifier
+    return "tokens issued" if secrets.compare_digest(calc, stored_challenge) else "invalid_grant"
+
+print("app redeems the code with its verifier:     ", token_endpoint(challenge, verifier))
+print("attacker who stole the code, no verifier:   ", token_endpoint(challenge, secrets.token_urlsafe(64)))
+print("method 'plain' leaks: challenge == verifier, so anyone who sees the request can redeem:",
+      token_endpoint("seen-in-url", "seen-in-url", method="plain"))
+
+# RFC 7636 vector: OK
+# verifier length: 64 | challenge length: 43
+# challenge reveals the verifier? no (SHA-256 is one-way)
+# app redeems the code with its verifier:      tokens issued
+# attacker who stole the code, no verifier:    invalid_grant
+# method 'plain' leaks: challenge == verifier, so anyone who sees the request can redeem: tokens issued
+```
+
+</En>
+<Ur>
+
+```text
+import base64, hashlib, secrets
+
+def s256(verifier: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+
+# RFC 7636, Appendix B test vector
+rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+rfc_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+print("RFC 7636 vector:", "OK" if s256(rfc_verifier) == rfc_challenge else "FAIL")
+
+# A new login: the verifier stays in the app, only the challenge goes through the browser
+verifier = secrets.token_urlsafe(64)[:64]
+challenge = s256(verifier)
+print("verifier length:", len(verifier), "| challenge length:", len(challenge))
+print("challenge reveals the verifier?", "no (SHA-256 is one-way)")
+
+def token_endpoint(stored_challenge, presented_verifier, method="S256"):
+    calc = s256(presented_verifier) if method == "S256" else presented_verifier
+    return "tokens issued" if secrets.compare_digest(calc, stored_challenge) else "invalid_grant"
+
+print("app redeems the code with its verifier:     ", token_endpoint(challenge, verifier))
+print("attacker who stole the code, no verifier:   ", token_endpoint(challenge, secrets.token_urlsafe(64)))
+print("method 'plain' leaks: challenge == verifier, so anyone who sees the request can redeem:",
+      token_endpoint("seen-in-url", "seen-in-url", method="plain"))
+
+# RFC 7636 vector: OK
+# verifier length: 64 | challenge length: 43
+# challenge reveals the verifier? no (SHA-256 is one-way)
+# app redeems the code with its verifier:      tokens issued
+# attacker who stole the code, no verifier:    invalid_grant
+# method 'plain' leaks: challenge == verifier, so anyone who sees the request can redeem: tokens issued
+```
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="An ID token is signed correctly but its aud is another application. What should your app do?">
+<Option>Accept it, the signature is valid</Option>
+<Option correct>Reject it</Option>
+<Option>Accept it only for read access</Option>
+<Explanation>A token for one app must not log a user in to another.</Explanation>
+</Question>
+<Question q="What does PKCE protect against?">
+<Option>Weak passwords</Option>
+<Option correct>A stolen authorization code being redeemed by someone else</Option>
+<Option>Expired certificates</Option>
+<Explanation>Only the app that started the login knows the verifier.</Explanation>
+</Question>
+<Question q="Which certificate should a SAML service provider use to verify assertions?">
+<Option>The one included in the assertion</Option>
+<Option correct>The IdP certificate configured on the SP in advance</Option>
+<Option>Any certificate with the IdP's name</Option>
+<Explanation>Otherwise attackers sign with their own look-alike certificate.</Explanation>
+</Question>
+<Question q="What is the state parameter for in OIDC?">
+<Option>Storing the user's role</Option>
+<Option correct>Protecting the login flow against CSRF</Option>
+<Option>Encrypting the token</Option>
+<Explanation>The app checks the value it sent comes back unchanged.</Explanation>
+</Question>
+<Question q="Why is SSO a security improvement?">
+<Option>It removes the need for MFA</Option>
+<Option correct>MFA, policy and deprovisioning are enforced in one place for many apps</Option>
+<Option>Apps no longer need to check tokens</Option>
+<Explanation>Every app still validates, but authentication is centralised.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- SSO centralises authentication at an IdP; apps receive signed assertions or ID tokens, never passwords.
+- Validate everything: signature with the configured key, issuer, audience, expiry, and nonce or InResponseTo.
+- In OIDC use the authorization code flow with state, nonce, PKCE and exact redirect URIs.
+- In SAML require signatures, pin the IdP certificate and read only signed content.
+- Turn off local passwords, align session lifetimes, and protect the IdP above all.
+
+</En>
+<Ur>
+
+- SSO authentication ko IdP par markazi karta; apps ko signed assertions ya ID tokens milte, passwords kabhi nahi.
+- Sab kuch validate karein: configure ki gayi key se signature, issuer, audience, expiry, aur nonce ya InResponseTo.
+- OIDC me state, nonce, PKCE aur bilkul durust redirect URIs ke saath authorization code flow istemal karein.
+- SAML me signatures lazmi karein, IdP certificate pin karein aur sirf signed content parhein.
+- Local passwords band karein, session ki muddat milayen, aur sab se barh kar IdP ki hifazat karein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about SSO">
+
+**Key rotation.** IdPs rotate signing keys; apps should fetch the JWKS (or SAML metadata) on a schedule and pick the key by `kid`, rather than hard-coding one key forever.
+
+**Logout.** Single logout is hard in practice; short app sessions plus revocation at the IdP and back-channel logout (OIDC) or SLO (SAML) reduce the gap.
+
+**SCIM with SSO.** SSO handles login; SCIM creates and removes the accounts inside each app, so a leaver can't still be listed as a user.
+
+**Federation.** Organisations can trust each other's IdPs (B2B), and identity brokers translate between SAML and OIDC.
+
+**Token types.** An ID token says who the user is (for the app); an access token lets the app call an API (for the API). Don't send ID tokens to APIs, and validate access tokens' audience at each API.
+
+</DeepDive>
+
+<DeepDive title="Real world: the signature that was optional">
+
+A SaaS product added SAML for enterprise customers. Its code verified the assertion's signature **if** one was present, and accepted the assertion otherwise. A researcher removed the signature from their own assertion, changed the NameID to another customer's admin email, and logged in as that admin.
+
+The fix was small but the lesson was wide:
+
+1. Signatures are required, never optional, and must cover the assertion (or the whole response).
+2. Values are read only from the verified, signed element.
+3. Each customer's IdP certificate is pinned in configuration, and audience and expiry are always checked.
+4. A test suite of known SAML attacks (unsigned, wrapped, wrong audience, expired) runs on every release.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Protect the IdP** like a domain controller: phishing-resistant MFA for admins, change alerts, tight admin roles.
+- **Validate every field** that matters, using maintained libraries, and test with malicious inputs.
+- **Pin trust** to configured keys and issuers; refresh keys from the IdP's official metadata.
+- **Close the side doors**: local logins, legacy protocols and app passwords that skip SSO.
+- **Keep sessions short** enough that disabling a user at the IdP takes effect quickly everywhere.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is the difference between SAML and OpenID Connect?">
+Both provide SSO. SAML uses signed XML assertions, often posted through the browser, and is common in enterprise SaaS. OIDC builds on OAuth 2.0, returns a signed JWT ID token after an authorization code exchange, and suits modern web, mobile and API-based apps.
+</QA>
+
+<QA q="What must a relying party check in an ID token?">
+The signature against the IdP's published keys with an allowed algorithm, that iss is the expected issuer, aud contains its client ID, exp is in the future, and nonce matches the value it sent. It should identify the user by iss and sub.
+</QA>
+
+<QA q="Why use PKCE even for confidential clients?">
+Authorization codes travel through the browser and can be intercepted or injected. PKCE binds the code to the client that started the flow, so a stolen or injected code can't be redeemed, which is why current OAuth best practice recommends it for all clients.
+</QA>
+
+<QA q="What is XML signature wrapping?">
+An attack where the attacker keeps a validly signed element in a SAML message but adds or moves an unsigned element that the application then reads, for example a different NameID. The defence is to read data only from the element the signature verification actually covered, using a well-tested library.
+</QA>
+
+<QA q="What are the security risks of SSO?">
+The IdP becomes a single point of compromise, so a stolen IdP admin account or session gives access to everything. Misconfigured apps that skip validation, loose redirect URIs, long app sessions and local passwords left enabled also undermine it.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Single sign-on">One authentication for many applications.</Term>
+  <Term name="Identity provider">System that authenticates users for apps.</Term>
+  <Term name="Service provider">SAML application relying on an IdP.</Term>
+  <Term name="Relying party">OIDC application relying on an IdP.</Term>
+  <Term name="SAML assertion">Signed XML statement about a user.</Term>
+  <Term name="ID token">Signed JWT describing the authenticated user.</Term>
+  <Term name="Issuer">Entity that created a token.</Term>
+  <Term name="Audience">Intended recipient of a token.</Term>
+  <Term name="Authorization code">One-time code exchanged for tokens.</Term>
+  <Term name="state">Anti-CSRF value in the login flow.</Term>
+  <Term name="nonce">Value binding an ID token to one login.</Term>
+  <Term name="PKCE">Proof key binding a code to its requester.</Term>
+  <Term name="JWKS">Set of an IdP's public signing keys.</Term>
+  <Term name="Redirect URI">Registered callback address of an app.</Term>
+  <Term name="XML signature wrapping">Attack exploiting unsigned XML elements.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Run Keycloak in Docker, register an OIDC client and log in to a small app with it.
+2. Fetch a real IdP's `/.well-known/openid-configuration` and list its endpoints and signing algorithms.
+3. Add key rotation to the OIDC example: a second key with a new `kid`.
+4. Write tests for your own SSO integration covering wrong audience, expiry and nonce.
+5. List the apps you use that have SSO and those that still have local passwords.
+
+</DeepDive>
+
+Next: **Active Directory Basics**: the directory most organisations run, and why attackers target it.
