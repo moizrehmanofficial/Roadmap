@@ -1,0 +1,890 @@
+---
+title: "MFA and Phishing-Resistant Authentication"
+summary: "Passwords get phished, guessed and reused, so multi-factor authentication adds a second proof, but not all factors are equal: codes from SMS or an app can be typed into a fake site and relayed in seconds, while passkeys and security keys sign a login that only works on the real website. Learn from zero the factor types, SMS, TOTP, push and number matching, MFA fatigue, SIM swapping, adversary-in-the-middle phishing, and how WebAuthn and FIDO2 bind authentication to the origin with public-key cryptography. Then implement TOTP from the RFCs and pass the official test vectors, verify codes with a time window and replay protection, and watch a relayed code still get accepted. Next model a passkey login with real ECDSA signatures in which a look-alike domain gets nothing, replays fail and assertions for another origin are rejected. Includes push number matching with rate limits and an MFA coverage audit. Verified with Python 3.13 and cryptography 45."
+level: intermediate
+minutes: 40
+prerequisites: ["Identity Lifecycle", "Digital Signatures", "Password Storage: Salting and Slow Hashes"]
+tags: ["security", "identity", "MFA", "passkeys", "WebAuthn", "phishing"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+**Authentication** proves who you are with one or more **factors**: something you **know** (a password or PIN), something you **have** (a phone, a security key) and something you **are** (a fingerprint or face). **Multi-factor authentication (MFA)** requires at least two different kinds, so a stolen password alone isn't enough, and it stops most automated account takeover. But factors differ a lot. **SMS codes** can be intercepted or redirected through **SIM swapping**. **TOTP** apps generate a 6-digit code from a shared secret and the time, and **push** notifications ask the user to approve; both are better than SMS, but both share a weakness: the user can be tricked into giving the code or approval to an attacker. Modern phishing kits run as an **adversary-in-the-middle (AiTM)** proxy: the victim logs in to a look-alike site, the proxy forwards the password and code to the real site within seconds, and keeps the session cookie. Push users can be worn down by **MFA fatigue** (repeated prompts until they tap Approve); **number matching** and rate limits help. **Phishing-resistant** MFA removes the human judgement: with **FIDO2/WebAuthn**, used by **passkeys** and **security keys**, the device holds a private key per website and signs a server **challenge** together with the **origin** the browser actually visited. A look-alike domain can't get a valid signature for the real site, and the server stores only a **public key**, so a database breach leaks nothing reusable. Organisations should require MFA everywhere, phishing-resistant MFA for admins first, and treat SMS as a last resort.
+</En>
+<Ur>
+**Authentication** ek ya zyada **factors** se sabit karti ke aap kaun hain: jo aap **jaante** (password ya PIN), jo aap ke **paas** hai (phone, security key) aur jo aap **hain** (fingerprint ya chehra). **Multi-factor authentication (MFA)** kam az kam do mukhtalif qismen mangti, isliye sirf chori password kaafi nahi, aur ye zyada tar khud kaar account takeover rokti hai. Lekin factors me bohat farq hai. **SMS codes** beech me pakre ya **SIM swapping** se mode ja sakte. **TOTP** apps mushtarka secret aur waqt se 6 hindson ka code banati, aur **push** notifications user se manzoori mangti; dono SMS se behtar, lekin dono ki ek kamzori mushtarka: user ko dhoke se code ya manzoori hamla awar ko dene par majboor kiya ja sakta. Jadeed phishing kits **adversary-in-the-middle (AiTM)** proxy ki tarah chalti: victim milti julti site par login karta, proxy password aur code seconds me asal site ko bhejta, aur session cookie rakh leta. Push users ko **MFA fatigue** (baar baar prompts jab tak woh Approve na daba dein) se thakaya ja sakta; **number matching** aur rate limits madad karti hain. **Phishing-resistant** MFA insani faisla hata deti: **FIDO2/WebAuthn** ke saath, jise **passkeys** aur **security keys** istemal karti, device har website ki private key rakhta aur server ke **challenge** ko us **origin** ke saath sign karta jo browser ne waqai khola. Milta julta domain asal site ke liye durust signature nahi le sakta, aur server sirf **public key** rakhta, isliye database breach kuch dobara istemal layak leak nahi karta. Idaron ko har jagah MFA lazmi karni chahiye, pehle admins ke liye phishing-resistant MFA, aur SMS ko aakhri chara samajhna chahiye.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Method | How it works | Main weakness | Phishing-resistant? |
+| --- | --- | --- | --- |
+| **SMS / voice code** | code sent to a phone number | SIM swap, interception, relay | no |
+| **Email code** | code sent to an inbox | inbox compromise, relay | no |
+| **TOTP app** | 6 digits from secret + time | user types it on a fake site | no |
+| **Push approve** | tap Approve on the phone | MFA fatigue, relay | no |
+| **Push with number matching** | type the number shown on the login screen | relay by a real-time proxy | partly |
+| **Passkey (FIDO2/WebAuthn)** | device signs challenge + origin | lost device (have recovery) | **yes** |
+| **Security key (FIDO2)** | hardware key signs challenge + origin | must be carried | **yes** |
+| **Smart card / certificate** | private key on a card | infrastructure | **yes** |
+
+</En>
+<Ur>
+
+| Tareeqa | Kaise chalta | Bunyadi kamzori | Phishing-resistant? |
+| --- | --- | --- | --- |
+| **SMS / voice code** | phone number par code | SIM swap, beech me pakarna, relay | nahi |
+| **Email code** | inbox par code | inbox compromise, relay | nahi |
+| **TOTP app** | secret + waqt se 6 hindse | user jaali site par likh deta | nahi |
+| **Push approve** | phone par Approve dabana | MFA fatigue, relay | nahi |
+| **Number matching wala push** | login screen par dikha number likhna | real-time proxy se relay | kuch had tak |
+| **Passkey (FIDO2/WebAuthn)** | device challenge + origin sign karta | gum device (recovery rakhein) | **haan** |
+| **Security key (FIDO2)** | hardware key challenge + origin sign karti | saath rakhni padti | **haan** |
+| **Smart card / certificate** | card par private key | infrastructure | **haan** |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Stolen and phished credentials are behind a large share of breaches; MFA blocks most automated attacks.
+- Attackers now phish MFA codes and push approvals routinely, so the type of MFA matters.
+- Passkeys are both safer and easier: no codes to type, nothing reusable stored on the server.
+
+</En>
+<Ur>
+
+- Chori aur phish kiye credentials breaches ke bare hisse ke peeche hain; MFA zyada tar khud kaar hamle rokti.
+- Hamla awar ab MFA codes aur push manzooriyan aam tor par phish karte, isliye MFA ki qism ahem hai.
+- Passkeys mehfooz bhi aur aasan bhi: likhne ke codes nahi, server par dobara istemal layak kuch mehfooz nahi.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Users | Recommended |
+| --- | --- |
+| Admins, finance, executives, developers with production access | security keys or passkeys, required |
+| All staff | passkeys or an authenticator app with number matching; no SMS |
+| Customers of a consumer app | offer passkeys, allow TOTP, keep SMS only as fallback |
+| Shared or kiosk devices | security keys carried by the user |
+| Account recovery | as strong as login: backup passkey or key, verified help desk process |
+
+</En>
+<Ur>
+
+| Users | Tajweez |
+| --- | --- |
+| Admins, finance, executives, production access wale developers | security keys ya passkeys, lazmi |
+| Tamam staff | passkeys ya number matching wali authenticator app; SMS nahi |
+| Consumer app ke customers | passkeys pesh karein, TOTP ki ijazat, SMS sirf fallback |
+| Mushtarka ya kiosk devices | user ki saath rakhi security keys |
+| Account recovery | login jitni mazboot: backup passkey ya key, tasdeeq shuda help desk tareeqa |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+TOTP:      code = HOTP(secret, floor(unix_time / 30))      # same secret on phone and server
+WebAuthn:  server sends a random challenge
+           browser builds clientData = {challenge, origin: the URL actually visited}
+           authenticator signs (site ID + counter + hash(clientData)) with the site's private key
+           server checks origin, challenge, signature (stored public key) and counter
+```
+
+</En>
+<Ur>
+
+```text
+TOTP:      code = HOTP(secret, floor(unix_time / 30))      # same secret on phone and server
+WebAuthn:  server sends a random challenge
+           browser builds clientData = {challenge, origin: the URL actually visited}
+           authenticator signs (site ID + counter + hash(clientData)) with the site's private key
+           server checks origin, challenge, signature (stored public key) and counter
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **getting into a members' club**.
+
+- A **password** is the club's secret word: anyone who overhears it can say it.
+- A **TOTP code** is a number printed on your membership card that changes every half minute. Better, but a con artist at a fake entrance can ask for it and run to the real door before it changes.
+- A **push prompt** is the club phoning you: "someone is at the door, is it you?" Ring at 2 a.m. ten times and a sleepy member says yes just to make it stop.
+- A **passkey** is a special stamp machine that checks which building it's standing in before it stamps. At the real club it stamps; at the fake entrance across the road it simply won't work, however convincing the doorman looks. And the club only keeps a picture of your stamp, which can't be used to make a new one.
+
+</En>
+<Ur>
+
+**Members club me dakhla** socheyn.
+
+- **Password** club ka khufia lafz hai: jo bhi sun le bol sakta.
+- **TOTP code** aap ke membership card par chhapa number hai jo har aadhe minute badalta. Behtar, lekin jaali darwaze par dhokebaz ise maang kar badalne se pehle asal darwaze tak bhaag sakta.
+- **Push prompt** club ka aap ko phone hai: "darwaze par koi hai, kya aap ho?" Raat 2 baje das dafa bajayen to neend me rukn sirf band karwane ke liye haan keh deta.
+- **Passkey** khaas mohr machine hai jo mohr lagane se pehle check karti ke woh kis imarat me khari hai. Asal club me mohr lagati; sarak paar jaali darwaze par bilkul nahi chalti, doorman kitna bhi qabil-e-yaqeen lage. Aur club sirf aap ki mohr ki tasveer rakhta, jis se nayi mohr nahi ban sakti.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Factor** | Type of proof | know, have, are |
+| **MFA** | Two or more different factors | password + passkey |
+| **TOTP** | Time-based one-time password | 6-digit app code |
+| **HOTP** | Counter-based one-time password | the base of TOTP |
+| **SIM swap** | Moving someone's number to an attacker's SIM | SMS codes stolen |
+| **MFA fatigue** | Spamming push prompts until approved | push bombing |
+| **Number matching** | Typing the number shown on the login screen | stops blind approval |
+| **AiTM phishing** | Proxy relaying login and stealing the session | phishing kits |
+| **FIDO2 / WebAuthn** | Standard for public-key login in browsers | passkeys |
+| **Passkey** | FIDO credential synced or on a device | phone unlock to sign in |
+| **Origin binding** | Signature includes the real site address | fake domains fail |
+| **Relying party** | The website verifying the login | shop.example |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Factor** | Saboot ki qism | jaanna, paas hona, hona |
+| **MFA** | Do ya zyada mukhtalif factors | password + passkey |
+| **TOTP** | Waqt par mabni ek dafa ka password | app ka 6 hindson ka code |
+| **HOTP** | Counter par mabni ek dafa ka password | TOTP ki bunyad |
+| **SIM swap** | Kisi ka number hamla awar ki SIM par le jana | SMS codes chori |
+| **MFA fatigue** | Manzoori tak push prompts ki bauchhar | push bombing |
+| **Number matching** | Login screen ka dikha number likhna | andhi manzoori rokta |
+| **AiTM phishing** | Login relay kar ke session churane wala proxy | phishing kits |
+| **FIDO2 / WebAuthn** | Browsers me public-key login ka standard | passkeys |
+| **Passkey** | Sync ya device par FIDO credential | sign in ke liye phone unlock |
+| **Origin binding** | Signature me asal site ka address | jaali domains nakam |
+| **Relying party** | Login tasdeeq karne wali website | shop.example |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="TOTP from the standards, and why codes can still be phished">
+
+<Tr>
+<En>
+`totp.py` implements **HOTP** (RFC 4226: HMAC of a counter, then "dynamic truncation" to a number) and **TOTP** (RFC 6238: the counter is the current time divided by 30 seconds), in about ten lines. It checks itself against the official RFC test vectors, shows a user's codes over a minute from a fixed moment, then verifies logins the way a server should: accept one step of clock drift either side, compare in constant time, and refuse a code from a step that was already used. Finally it simulates a phishing proxy that relays a victim's fresh code four seconds later.
+</En>
+<Ur>
+`totp.py` taqreeban das lines me **HOTP** (RFC 4226: counter ka HMAC, phir number tak "dynamic truncation") aur **TOTP** (RFC 6238: counter maujooda waqt ko 30 seconds se taqseem) banati hai. Ye khud ko RFC ke official test vectors se check karti, ek tay lamhe se ek minute me user ke codes dikhati, phir logins us tarah verify karti jaise server ko karna chahiye: ghari ke farq ka ek step dono taraf qubool, constant time me muqabla, aur pehle istemal hue step ka code radd. Aakhir me ek phishing proxy ki naqal banati jo victim ka taaza code chaar second baad relay karta hai.
+</Ur>
+</Tr>
+
+```bash
+cat > totp.py <<'EOF'
+import base64, hashlib, hmac, struct
+
+def hotp(key: bytes, counter: int, digits=6, algo=hashlib.sha1) -> str:
+    mac = hmac.new(key, struct.pack(">Q", counter), algo).digest()       # RFC 4226
+    offset = mac[-1] & 0x0F                                               # dynamic truncation
+    code = struct.unpack(">I", mac[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code % 10 ** digits).zfill(digits)
+
+def totp(key: bytes, unix_time: int, step=30, digits=6, algo=hashlib.sha1) -> str:
+    return hotp(key, unix_time // step, digits, algo)                     # RFC 6238
+
+# 1. Check against the official RFC 6238 test vectors (SHA-1, 8 digits)
+rfc_key = b"12345678901234567890"
+for t, expected in [(59, "94287082"), (1111111109, "07081804"), (1234567890, "89005924"), (2000000000, "69279037")]:
+    got = totp(rfc_key, t, digits=8)
+    print(f"RFC vector t={t:<10} expected {expected} got {got} {'OK' if got == expected else 'FAIL'}")
+
+# 2. A user's secret, as stored in the authenticator app (base32 in the QR code)
+secret_b32 = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+key = base64.b32decode(secret_b32)
+now = 1_796_000_010                     # a fixed moment at the start of a 30 s window
+for offset in (0, 15, 30, 60):
+    print(f"{'t+' + str(offset) + 's':<6} code {totp(key, now + offset)}")
+
+# 3. Server-side verification: accept the current step and one step either side, never reuse a step
+last_used_step = {}
+def verify(user, code, at):
+    for drift in (-1, 0, 1):
+        step = at // 30 + drift
+        if hmac.compare_digest(hotp(key, step), code):
+            if last_used_step.get(user, -1) >= step:
+                return "rejected (code already used)"
+            last_used_step[user] = step
+            return f"accepted (drift {drift:+d})"
+    return "rejected (wrong or expired)"
+
+code = totp(key, now)
+print("fresh code:            ", verify("jane", code, now + 5))
+print("same code again:       ", verify("jane", code, now + 10))
+print("code from 2 min ago:   ", verify("jane", totp(key, now - 120), now + 40))
+
+# 4. Why TOTP is still phishable: a fake site relays the code to the real one within seconds
+victim_code = totp(key, now + 300)                 # victim types the code into a look-alike page
+relayed_at = now + 304                             # attacker's proxy submits it 4 seconds later
+last_used_step.clear()
+print("relayed by a phisher:  ", verify("jane", victim_code, relayed_at))
+EOF
+python3 totp.py
+```
+
+```text output
+RFC vector t=59         expected 94287082 got 94287082 OK
+RFC vector t=1111111109 expected 07081804 got 07081804 OK
+RFC vector t=1234567890 expected 89005924 got 89005924 OK
+RFC vector t=2000000000 expected 69279037 got 69279037 OK
+t+0s   code 100396
+t+15s  code 100396
+t+30s  code 208005
+t+60s  code 856618
+fresh code:             accepted (drift +0)
+same code again:        rejected (code already used)
+code from 2 min ago:    rejected (wrong or expired)
+relayed by a phisher:   accepted (drift +0)
+```
+
+<Happened>
+<Tr>
+<En>
+
+- All four **RFC 6238 test vectors** matched, so this small function is a correct TOTP: the same one your authenticator app runs. The secret in the QR code you scan is just a base32 string both sides keep.
+- The code stayed the same for the whole **30-second window** (t+0 and t+15) and changed at t+30 and t+60. That's why codes are short-lived but still usable for half a minute or more.
+- The server accepted a fresh code, **refused the same code a second time** (replay protection: it remembers the last used step), and refused a code from two minutes ago. `hmac.compare_digest` avoids leaking how many digits matched through timing.
+- The **relayed** code was **accepted**. Nothing in a TOTP code says where it was typed, so a real-time phishing proxy that passes it on within the window logs in as the victim, and then keeps the session cookie. Short windows and replay checks don't help against relay; that needs origin binding.
+- Because the server stores the TOTP **secret** itself (not a hash), a database leak of those secrets lets an attacker generate valid codes. Encrypt them at rest and keep them away from application logs.
+
+</En>
+<Ur>
+
+- Charon **RFC 6238 test vectors** mil gaye, isliye ye chhota function durust TOTP hai: wahi jo aap ki authenticator app chalati. Scan kiye QR code ka secret sirf ek base32 string hai jo dono taraf rakhte hain.
+- Code poori **30 second ki khirki** me wahi raha (t+0 aur t+15) aur t+30 aur t+60 par badla. Isi liye codes thori der ke hote lekin phir bhi aadha minute ya zyada istemal ho sakte.
+- Server ne taaza code qubool kiya, **wahi code doosri dafa radd kiya** (replay tahaffuz: ye aakhri istemal hua step yaad rakhta), aur do minute purana code radd kiya. `hmac.compare_digest` timing ke zariye ye leak hone se bachata ke kitne hindse mile.
+- **Relay** kiya code **qubool** hua. TOTP code me kuch nahi batata ke ye kahan likha gaya, isliye real-time phishing proxy jo ise khirki ke andar aage bhej de victim ki tarah login karta, aur phir session cookie rakh leta. Chhoti khirkiyan aur replay checks relay ke khilaf madad nahi karte; is ke liye origin binding chahiye.
+- Kyunke server TOTP **secret** khud rakhta (hash nahi), un secrets ka database leak hamla awar ko durust codes banane deta. Inhe at rest encrypt karein aur application logs se door rakhein.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Passkeys: signatures bound to the real website">
+
+<Tr>
+<En>
+`passkey_sim.py` is a simplified model of WebAuthn with real **ECDSA P-256** signatures from the `cryptography` package. The **authenticator** creates one key pair per site at registration and gives the server only the public key. The **browser** builds the client data with the **real origin** of the page and only lets a page request credentials for its own domain. The **server** issues random challenges and checks origin, challenge, signature and a signature counter. We log in to the real site, replay the response, try a look-alike phishing domain both ways, and present an assertion made for another origin.
+</En>
+<Ur>
+`passkey_sim.py` `cryptography` package ke asal **ECDSA P-256** signatures ke saath WebAuthn ka saada model hai. **Authenticator** registration par har site ka ek key pair banata aur server ko sirf public key deta. **Browser** page ke **asal origin** ke saath client data banata aur page ko sirf apne domain ke credentials mangne deta. **Server** random challenges deta aur origin, challenge, signature aur signature counter check karta. Hum asal site par login karte, response dobara chalate, milta julta phishing domain dono tareeqon se aazmate, aur kisi aur origin ke liye bani assertion pesh karte hain.
+</Ur>
+</Tr>
+
+```bash
+export UV_EXCLUDE_NEWER=2025-06-01T00:00:00Z
+uv venv -q --python 3.13 .venv && uv pip install -q --python .venv "cryptography==45.0.3"
+cat > passkey_sim.py <<'EOF'
+# A simplified model of how WebAuthn / passkeys bind a login to the website's origin.
+# Real browsers and authenticators do this for you; the cryptography here is real ECDSA P-256.
+import hashlib, json, os
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+class Authenticator:                      # the phone, security key or laptop chip
+    def __init__(self):
+        self.keys, self.counter = {}, 0
+    def register(self, rp_id):            # one key pair per website (relying party)
+        self.keys[rp_id] = ec.generate_private_key(ec.SECP256R1())
+        return self.keys[rp_id].public_key()
+    def sign(self, rp_id, client_data: bytes):
+        if rp_id not in self.keys:
+            return None                   # no credential for this site: nothing to give away
+        self.counter += 1
+        signed = hashlib.sha256(rp_id.encode()).digest() + self.counter.to_bytes(4, "big") + hashlib.sha256(client_data).digest()
+        return self.counter, self.keys[rp_id].sign(signed, ec.ECDSA(hashes.SHA256()))
+
+class Browser:                            # the browser fills in the REAL origin; a web page can't fake it
+    def __init__(self, auth): self.auth = auth
+    def login(self, page_origin, rp_id, challenge):
+        if not page_origin.endswith(rp_id):       # a page may only ask for credentials of its own domain
+            return None
+        cd = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": page_origin}).encode()
+        result = self.auth.sign(rp_id, cd)
+        return (cd, *result) if result else None
+
+class Server:                             # the real site: shop.example
+    RP_ID, ORIGIN = "shop.example", "https://shop.example"
+    def __init__(self, public_key): self.pub, self.last_counter, self.issued = public_key, 0, set()
+    def challenge(self):
+        c = os.urandom(16).hex(); self.issued.add(c); return c
+    def verify(self, response):
+        if response is None:
+            return "rejected: no assertion"
+        cd, counter, sig = response
+        data = json.loads(cd)
+        if data["origin"] != self.ORIGIN:
+            return f"rejected: signed for origin {data['origin']}"
+        if data["challenge"] not in self.issued:
+            return "rejected: unknown or reused challenge"
+        signed = hashlib.sha256(self.RP_ID.encode()).digest() + counter.to_bytes(4, "big") + hashlib.sha256(cd).digest()
+        try:
+            self.pub.verify(sig, signed, ec.ECDSA(hashes.SHA256()))
+        except InvalidSignature:
+            return "rejected: bad signature"
+        if counter <= self.last_counter:
+            return "rejected: counter went backwards (cloned key?)"
+        self.issued.discard(data["challenge"]); self.last_counter = counter
+        return "accepted"
+
+auth = Authenticator(); browser = Browser(auth)
+server = Server(auth.register("shop.example"))           # registration: the server stores only a public key
+
+ok = browser.login("https://shop.example", "shop.example", server.challenge())
+print("real site login:                  ", server.verify(ok))
+print("replaying that same response:     ", server.verify(ok))
+
+# Phishing page on a look-alike domain relays the real site's challenge to the victim
+c = server.challenge()
+print("look-alike asks for shop.example: ",
+      "browser refuses" if browser.login("https://shop-example-login.example", "shop.example", c) is None else "signed")
+phish = browser.login("https://shop-example-login.example", "shop-example-login.example", c)
+print("look-alike asks for its own:      ", "nothing to sign (never registered)" if phish is None else "signed")
+
+# Even a stolen signature for another origin is useless to the real server
+forged_cd = json.dumps({"type": "webauthn.get", "challenge": c, "origin": "https://evil.example"}).encode()
+print("assertion made for another origin:", server.verify((forged_cd, *auth.sign("shop.example", forged_cd))))
+print(f"server stores per user:            a public key on a {server.pub.key_size}-bit curve, no shared secret")
+EOF
+.venv/bin/python passkey_sim.py
+```
+
+```text output
+real site login:                   accepted
+replaying that same response:      rejected: unknown or reused challenge
+look-alike asks for shop.example:  browser refuses
+look-alike asks for its own:       nothing to sign (never registered)
+assertion made for another origin: rejected: signed for origin https://evil.example
+server stores per user:            a public key on a 256-bit curve, no shared secret
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The **real site login** was accepted: the signature verified with the stored public key, the origin was `https://shop.example`, and the challenge was one the server had just issued.
+- **Replaying** the same response was rejected because each challenge works once. A captured login is worth nothing later.
+- On the **look-alike domain**, the browser refused to ask for the `shop.example` credential, because a page can only use credentials scoped to its own domain. Asking for its own domain's credential produced **nothing to sign**, since the user never registered there. The user's judgement played no part: there's no code to type in the wrong place.
+- An assertion signed with **another origin** in its client data was rejected by the server even though the signature itself was valid. That's **origin binding**: a proxy can relay bytes, but it can't change the origin the browser recorded without breaking the signature.
+- The server stores only a **public key**. If its database leaks, attackers get nothing they can log in with, unlike passwords and TOTP secrets. The signature **counter** helps detect a cloned authenticator. Real WebAuthn adds attestation, user verification (PIN or biometrics) and a precise format; use a maintained library rather than writing your own.
+
+</En>
+<Ur>
+
+- **Asal site login** qubool hua: signature mehfooz public key se tasdeeq hua, origin `https://shop.example` tha, aur challenge woh tha jo server ne abhi diya.
+- Wahi response **dobara chalana** radd hua kyunke har challenge ek dafa chalta. Pakra gaya login baad me bekaar hai.
+- **Milte julte domain** par browser ne `shop.example` credential mangne se inkar kiya, kyunke page sirf apne domain ke credentials istemal kar sakta. Apne domain ka credential mangne par **sign karne ko kuch nahi** mila, kyunke user ne wahan kabhi register nahi kiya. User ke faisle ka koi kirdar nahi tha: ghalat jagah likhne ko koi code hi nahi.
+- Client data me **kisi aur origin** ke saath signed assertion server ne radd ki, halanke signature khud durust tha. Ye **origin binding** hai: proxy bytes relay kar sakta, lekin browser ka record kiya origin signature tore baghair nahi badal sakta.
+- Server sirf **public key** rakhta. Agar us ka database leak ho, hamla awaron ko login karne layak kuch nahi milta, passwords aur TOTP secrets ke bar-aks. Signature **counter** clone authenticator pakarne me madad karta. Asal WebAuthn attestation, user verification (PIN ya biometrics) aur durust format jorta; apna likhne ke bajaye maintained library istemal karein.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="MFA everywhere except where it matters most">
+
+```text
+Staff: TOTP required.
+Admins: same TOTP; break-glass admin: password only; legacy IMAP/SMTP: password only (no MFA possible)
+```
+
+</Bad>
+<Good title="Strongest MFA on the most powerful accounts, no bypasses">
+
+```text
+Admins and finance: security keys or passkeys, required
+Legacy protocols without MFA support: disabled
+Break-glass: hardware key in a safe, alerts on any use
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Simple push approve with no limits">
+
+```text
+Push: "Approve sign-in?"  [Approve] [Deny]
+Unlimited prompts, no context shown
+```
+
+</Bad>
+<Good title="Number matching, context and limits">
+
+```text
+Push shows app, location and asks for the 2-digit number on the login screen
+max 3 prompts per 10 minutes, then lock and alert; "report suspicious" button
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Weak account recovery**: if a help desk resets MFA after a phone call, attackers call the help desk.
+- **SMS as the only option for high-value accounts**: SIM swapping is cheap for attackers.
+- **Remember-this-device for months** on shared or unmanaged machines.
+- **Not revoking sessions** after resetting MFA or a password: stolen session cookies keep working.
+- **Logging or emailing TOTP secrets and recovery codes** in plain text.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Kamzor account recovery**: agar help desk ek phone call ke baad MFA reset kar de, to hamla awar help desk ko call karte hain.
+- **Qeemti accounts ke liye sirf SMS**: SIM swapping hamla awaron ke liye sasti hai.
+- **Mushtarka ya unmanaged machines par mahinon ke liye remember-this-device**.
+- **MFA ya password reset ke baad sessions wapas na lena**: chori session cookies chalti rehti hain.
+- **TOTP secrets aur recovery codes saade text me log ya email karna**.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Push number matching and rate limiting">
+
+<Tr>
+<En>
+Model push MFA that asks the user to type the number shown on the login screen, and allows at most three prompts per ten minutes before blocking and flagging the account. Simulate an attacker with a stolen password spamming logins at 2 a.m., a tired user guessing a number to stop the prompts, and then a real login by the user.
+</En>
+<Ur>
+Aisa push MFA model karein jo user se login screen par dikha number likhwaye, aur block aur account flag karne se pehle das minute me zyada se zyada teen prompts de. Chori password wale hamla awar ki raat 2 baje logins ki bauchhar, prompts band karwane ke liye number ka andaza lagata thaka hua user, aur phir user ka asal login simulate karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+import random
+
+class PushMFA:
+    def __init__(self, max_per_window=3, window=600):
+        self.sent, self.max, self.window = [], max_per_window, window
+
+    def request(self, now, login_screen_number):
+        self.sent = [t for t in self.sent if now - t < self.window]
+        if len(self.sent) >= self.max:
+            return "blocked: too many prompts, account flagged for review"
+        self.sent.append(now)
+        return f"push sent: 'Enter the number shown on your login screen'"
+
+    @staticmethod
+    def user_response(typed, login_screen_number):
+        return "approved" if typed == login_screen_number else "denied (number didn't match)"
+
+rng = random.Random(4)
+mfa = PushMFA()
+print("attacker with a stolen password spams login attempts at night:")
+for minute in range(0, 6):
+    number = rng.randint(10, 99)            # shown only on the ATTACKER's login screen
+    print(f"  02:{minute:02d}  {mfa.request(minute * 60, number)}")
+# A tired user taps something to make it stop, but must type a number they can't see
+print("  user guesses a number to stop the prompts:", PushMFA.user_response(42, number))
+
+print("\nreal login by the user:")
+mfa2 = PushMFA()
+number = rng.randint(10, 99)
+print(" ", mfa2.request(0, number))
+print("  user types the number from their own screen:", PushMFA.user_response(number, number))
+
+# attacker with a stolen password spams login attempts at night:
+#   02:00  push sent: 'Enter the number shown on your login screen'
+#   02:01  push sent: 'Enter the number shown on your login screen'
+#   02:02  push sent: 'Enter the number shown on your login screen'
+#   02:03  blocked: too many prompts, account flagged for review
+#   02:04  blocked: too many prompts, account flagged for review
+#   02:05  blocked: too many prompts, account flagged for review
+#   user guesses a number to stop the prompts: denied (number didn't match)
+#
+# real login by the user:
+#   push sent: 'Enter the number shown on your login screen'
+#   user types the number from their own screen: approved
+```
+
+Number matching stops blind approval, and the limit stops endless prompts. A real-time phishing proxy could still show the victim the right number, which is why passkeys remain the goal.
+
+</En>
+<Ur>
+
+```text
+import random
+
+class PushMFA:
+    def __init__(self, max_per_window=3, window=600):
+        self.sent, self.max, self.window = [], max_per_window, window
+
+    def request(self, now, login_screen_number):
+        self.sent = [t for t in self.sent if now - t < self.window]
+        if len(self.sent) >= self.max:
+            return "blocked: too many prompts, account flagged for review"
+        self.sent.append(now)
+        return f"push sent: 'Enter the number shown on your login screen'"
+
+    @staticmethod
+    def user_response(typed, login_screen_number):
+        return "approved" if typed == login_screen_number else "denied (number didn't match)"
+
+rng = random.Random(4)
+mfa = PushMFA()
+print("attacker with a stolen password spams login attempts at night:")
+for minute in range(0, 6):
+    number = rng.randint(10, 99)            # shown only on the ATTACKER's login screen
+    print(f"  02:{minute:02d}  {mfa.request(minute * 60, number)}")
+# A tired user taps something to make it stop, but must type a number they can't see
+print("  user guesses a number to stop the prompts:", PushMFA.user_response(42, number))
+
+print("\nreal login by the user:")
+mfa2 = PushMFA()
+number = rng.randint(10, 99)
+print(" ", mfa2.request(0, number))
+print("  user types the number from their own screen:", PushMFA.user_response(number, number))
+
+# attacker with a stolen password spams login attempts at night:
+#   02:00  push sent: 'Enter the number shown on your login screen'
+#   02:01  push sent: 'Enter the number shown on your login screen'
+#   02:02  push sent: 'Enter the number shown on your login screen'
+#   02:03  blocked: too many prompts, account flagged for review
+#   02:04  blocked: too many prompts, account flagged for review
+#   02:05  blocked: too many prompts, account flagged for review
+#   user guesses a number to stop the prompts: denied (number didn't match)
+#
+# real login by the user:
+#   push sent: 'Enter the number shown on your login screen'
+#   user types the number from their own screen: approved
+```
+
+Number matching andhi manzoori rokti, aur hadd khatam na hone wale prompts rokti. Real-time phishing proxy phir bhi victim ko sahi number dikha sakta, isi liye passkeys asal manzil hain.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Audit MFA coverage across users">
+
+<Tr>
+<En>
+Give each MFA method a strength score (phishing-resistant methods score 4 or 5). For each user, take their strongest method and decide: phishing-resistant, no MFA (block sign-in), admin without phishing-resistant MFA (urgent), weak SMS-only, or acceptable but phishable. Report the percentage of users with phishing-resistant MFA.
+</En>
+<Ur>
+Har MFA tareeqe ko taqat ka score dein (phishing-resistant tareeqon ka score 4 ya 5). Har user ke liye us ka sab se mazboot tareeqa lein aur tay karein: phishing-resistant, MFA nahi (sign-in block), phishing-resistant MFA ke baghair admin (fori), kamzor sirf SMS, ya qabil-e-qubool lekin phish ho sakne wala. Phishing-resistant MFA wale users ka percentage batayen.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+STRENGTH = {  # higher is better; phishing-resistant methods are 4 and 5
+    "sms": 1, "voice": 1, "email-otp": 1, "totp": 2, "push": 2, "push-number-match": 3,
+    "passkey": 5, "security-key": 5, "smartcard": 4,
+}
+users = {
+    "jane (finance)":   ["sms"],
+    "bob (engineer)":   ["totp", "passkey"],
+    "ana (admin)":      ["sms", "push"],
+    "tom (support)":    ["push-number-match"],
+    "lisa (admin)":     ["security-key"],
+    "sam (sales)":      [],
+}
+resistant = 0
+for user, methods in users.items():
+    best = max((STRENGTH[m] for m in methods), default=0)
+    admin = "admin" in user
+    if best >= 4:
+        resistant += 1
+        verdict = "phishing-resistant"
+    elif best == 0:
+        verdict = "NO MFA: block sign-in until enrolled"
+    elif admin:
+        verdict = "ADMIN without phishing-resistant MFA: enrol a security key now"
+    elif best == 1:
+        verdict = "weak (SIM swap, phishing): move to an app or passkey"
+    else:
+        verdict = "OK for now, phishable: plan passkeys"
+    print(f"{user:<18} {', '.join(methods) or '-':<20} {verdict}")
+print(f"phishing-resistant coverage: {resistant}/{len(users)} users ({100 * resistant // len(users)}%)")
+
+# jane (finance)     sms                  weak (SIM swap, phishing): move to an app or passkey
+# bob (engineer)     totp, passkey        phishing-resistant
+# ana (admin)        sms, push            ADMIN without phishing-resistant MFA: enrol a security key now
+# tom (support)      push-number-match    OK for now, phishable: plan passkeys
+# lisa (admin)       security-key         phishing-resistant
+# sam (sales)        -                    NO MFA: block sign-in until enrolled
+# phishing-resistant coverage: 2/6 users (33%)
+```
+
+</En>
+<Ur>
+
+```text
+STRENGTH = {  # higher is better; phishing-resistant methods are 4 and 5
+    "sms": 1, "voice": 1, "email-otp": 1, "totp": 2, "push": 2, "push-number-match": 3,
+    "passkey": 5, "security-key": 5, "smartcard": 4,
+}
+users = {
+    "jane (finance)":   ["sms"],
+    "bob (engineer)":   ["totp", "passkey"],
+    "ana (admin)":      ["sms", "push"],
+    "tom (support)":    ["push-number-match"],
+    "lisa (admin)":     ["security-key"],
+    "sam (sales)":      [],
+}
+resistant = 0
+for user, methods in users.items():
+    best = max((STRENGTH[m] for m in methods), default=0)
+    admin = "admin" in user
+    if best >= 4:
+        resistant += 1
+        verdict = "phishing-resistant"
+    elif best == 0:
+        verdict = "NO MFA: block sign-in until enrolled"
+    elif admin:
+        verdict = "ADMIN without phishing-resistant MFA: enrol a security key now"
+    elif best == 1:
+        verdict = "weak (SIM swap, phishing): move to an app or passkey"
+    else:
+        verdict = "OK for now, phishable: plan passkeys"
+    print(f"{user:<18} {', '.join(methods) or '-':<20} {verdict}")
+print(f"phishing-resistant coverage: {resistant}/{len(users)} users ({100 * resistant // len(users)}%)")
+
+# jane (finance)     sms                  weak (SIM swap, phishing): move to an app or passkey
+# bob (engineer)     totp, passkey        phishing-resistant
+# ana (admin)        sms, push            ADMIN without phishing-resistant MFA: enrol a security key now
+# tom (support)      push-number-match    OK for now, phishable: plan passkeys
+# lisa (admin)       security-key         phishing-resistant
+# sam (sales)        -                    NO MFA: block sign-in until enrolled
+# phishing-resistant coverage: 2/6 users (33%)
+```
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Why can a TOTP code be phished?">
+<Option>Its secret is sent in every code</Option>
+<Option correct>Nothing in the code is tied to the website, so a proxy can relay it within its window</Option>
+<Option>It never expires</Option>
+<Explanation>The user types it wherever they're asked.</Explanation>
+</Question>
+<Question q="What makes WebAuthn and passkeys phishing-resistant?">
+<Option>Longer codes</Option>
+<Option correct>The signature covers the origin the browser actually visited</Option>
+<Option>They use SMS as a backup</Option>
+<Explanation>A look-alike domain can't produce a valid assertion for the real site.</Explanation>
+</Question>
+<Question q="What is MFA fatigue?">
+<Option>Users forgetting passwords</Option>
+<Option correct>Sending repeated push prompts until the user approves one</Option>
+<Option>Codes expiring too fast</Option>
+<Explanation>Number matching and rate limits reduce it.</Explanation>
+</Question>
+<Question q="What does a passkey server store for each user?">
+<Option>The private key</Option>
+<Option>A shared TOTP secret</Option>
+<Option correct>A public key</Option>
+<Explanation>A leak of public keys gives attackers nothing to log in with.</Explanation>
+</Question>
+<Question q="Which accounts should get phishing-resistant MFA first?">
+<Option>Guest Wi-Fi users</Option>
+<Option correct>Administrators and other high-privilege users</Option>
+<Option>New joiners only</Option>
+<Explanation>They have the biggest blast radius if compromised.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- MFA combines different factor types and stops most automated account takeover.
+- SMS, email codes, TOTP and plain push can all be phished or relayed by real-time proxies.
+- Number matching and prompt limits reduce MFA fatigue; they don't stop relay.
+- Passkeys and security keys (FIDO2/WebAuthn) sign the real origin and store only public keys on the server.
+- Require phishing-resistant MFA for admins first, close bypasses, and make recovery as strong as login.
+
+</En>
+<Ur>
+
+- MFA mukhtalif factor qismen milati aur zyada tar khud kaar account takeover rokti.
+- SMS, email codes, TOTP aur saada push sab real-time proxies se phish ya relay ho sakte.
+- Number matching aur prompt hudood MFA fatigue kam karti; relay nahi rokti.
+- Passkeys aur security keys (FIDO2/WebAuthn) asal origin sign karti aur server par sirf public keys rakhti.
+- Pehle admins ke liye phishing-resistant MFA lazmi karein, bypasses band karein, aur recovery ko login jitna mazboot banayen.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about MFA">
+
+**Synced vs device-bound passkeys.** Synced passkeys live in a password manager or platform account and survive a lost phone; device-bound keys never leave the hardware and suit high-security roles.
+
+**Libraries.** Use maintained WebAuthn libraries (for example `py_webauthn`, SimpleWebAuthn for JavaScript) that handle CBOR, attestation and edge cases; never hand-roll production crypto.
+
+**Conditional access.** Identity providers can require stronger factors based on risk: new device, unusual location, admin action, sensitive app.
+
+**Token theft.** After any login, the session cookie or token becomes the target; bind tokens to devices where possible, keep them short-lived, and revoke on risk.
+
+**Standards.** NIST SP 800-63B rates authenticators by assurance level and discourages SMS; government programmes increasingly mandate phishing-resistant MFA.
+
+</DeepDive>
+
+<DeepDive title="Real world: the help desk call that beat MFA">
+
+An attacker found a company's IT staff on a professional networking site, phoned the help desk pretending to be one of them, and said they had a new phone and needed MFA reset. The agent reset it. The attacker enrolled their own device, logged in to the identity provider as an IT admin, and from there reached systems across the company.
+
+Every account had MFA. The weakness was the recovery process, which trusted a voice on the phone.
+
+The fixes:
+
+1. MFA resets for privileged users require in-person or video verification and a manager's approval.
+2. Admins moved to hardware security keys, with a second key stored securely as backup.
+3. Alerts on any MFA change for privileged accounts, and new devices treated as high risk for a day.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Rank methods**: passkeys and security keys at the top, SMS at the bottom.
+- **Protect the most powerful accounts first** and remove every way around MFA (legacy protocols, app passwords).
+- **Secure the whole flow**: enrolment, recovery, session lifetime and revocation.
+- **Watch for attacks**: repeated push prompts, impossible travel, new MFA devices, logins from proxy infrastructure.
+- **Make the secure way easy**: passkeys are faster than codes, which helps adoption.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What are the three authentication factor types?">
+Something you know, such as a password or PIN; something you have, such as a phone or security key; and something you are, such as a fingerprint. MFA requires at least two different types.
+</QA>
+
+<QA q="Why is SMS considered weak MFA?">
+Codes can be redirected by SIM swapping or number porting, intercepted through telecom weaknesses, and phished like any typed code. It's better than no MFA, but not suitable for high-value accounts.
+</QA>
+
+<QA q="How does an adversary-in-the-middle phishing attack bypass TOTP?">
+The victim visits a proxy that looks like the real site. The proxy forwards the username, password and TOTP code to the real site in real time, completes the login and captures the session cookie, giving the attacker a logged-in session.
+</QA>
+
+<QA q="What makes FIDO2 phishing-resistant?">
+The authenticator signs a server challenge together with the origin recorded by the browser, using a private key scoped to that site. A look-alike domain can't get a signature valid for the real origin, and nothing reusable is typed or shared.
+</QA>
+
+<QA q="How would you defend against MFA fatigue attacks?">
+Use number matching and show context such as app and location, limit the number of prompts and lock or alert after repeated denials, let users report suspicious prompts, and move high-risk users to passkeys or security keys.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Authentication factor">Category of proof of identity.</Term>
+  <Term name="MFA">Authentication with two or more factor types.</Term>
+  <Term name="HOTP">Counter-based one-time password.</Term>
+  <Term name="TOTP">Time-based one-time password.</Term>
+  <Term name="SIM swapping">Hijacking a phone number.</Term>
+  <Term name="Push notification MFA">Approving a login on a phone.</Term>
+  <Term name="MFA fatigue">Push spam until approval.</Term>
+  <Term name="Number matching">Typing a code shown at login.</Term>
+  <Term name="AiTM phishing">Real-time proxy phishing.</Term>
+  <Term name="FIDO2">Open standard for passwordless authentication.</Term>
+  <Term name="WebAuthn">Browser API for FIDO2 credentials.</Term>
+  <Term name="Passkey">FIDO credential replacing passwords.</Term>
+  <Term name="Security key">Hardware FIDO authenticator.</Term>
+  <Term name="Origin binding">Tying authentication to the real site.</Term>
+  <Term name="Phishing-resistant MFA">MFA that can't be relayed to another site.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Scan the base32 secret from this lesson into an authenticator app and compare codes with `totp.py`.
+2. Add a passkey to one of your own accounts and look at where it's stored.
+3. Extend the TOTP verifier with a lockout after five wrong codes.
+4. List every way into one of your accounts that bypasses MFA (app passwords, recovery email).
+5. Read a WebAuthn library's verification code and match each check to this lesson.
+
+</DeepDive>
+
+Next: **Single Sign-On (SAML, OIDC)**: one login for many applications, and how it's verified.
