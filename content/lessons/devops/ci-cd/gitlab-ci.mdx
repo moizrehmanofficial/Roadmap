@@ -1,0 +1,900 @@
+---
+title: "GitLab CI"
+summary: "GitLab has CI/CD built in: one file, .gitlab-ci.yml, at the root of the repository describes the whole pipeline, and GitLab runners execute it. Learn from zero how GitLab pipelines are organised into stages and jobs, how runners and executors (shell, Docker, Kubernetes) work, how predefined variables like CI_COMMIT_BRANCH and CI_DEFAULT_BRANCH drive rules, how rules decide which jobs run for merge requests, the default branch or schedules, how artifacts, caches and environments work, how manual jobs gate production, and how extends, include, parallel matrix and needs keep large pipelines short and fast. Then run a four-stage pipeline locally with gitlab-ci-local, including an artifact passed to a staging deploy and a manual production job. Next build a pipeline with a reusable template, a parallel matrix and needs, and compare the jobs created for the default branch and for a merge request. Includes calculating how much needs shortens a pipeline and evaluating rules for different pipeline sources. Verified with gitlab-ci-local 4.56.2, Git 2.43 and Python 3.13."
+level: intermediate
+minutes: 30
+prerequisites: ["GitHub Actions in Depth"]
+tags: ["devops", "GitLab CI", "CI/CD", "pipelines", "YAML"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+In **GitLab CI/CD**, the pipeline lives in a single file, **`.gitlab-ci.yml`**, at the root of the repository. It is built from **jobs**, and each job belongs to a **stage**. Stages run **in order** (by default build, test, deploy, or the list you declare under `stages:`), and all jobs in a stage run **in parallel**. A job's `script:` holds shell commands. Jobs are executed by **GitLab Runner**, an agent installed on a machine; its **executor** decides how: directly in a shell, inside a Docker container (set with `image:`), or as Kubernetes pods. GitLab.com offers hosted runners, and teams can register their own. Every job gets **predefined variables** such as `CI_COMMIT_BRANCH`, `CI_DEFAULT_BRANCH`, `CI_PIPELINE_SOURCE` and `CI_COMMIT_SHORT_SHA`, plus your own **CI/CD variables**, which can be **masked** in logs and **protected** so only protected branches see them. **`rules:`** decide whether a job is added to a pipeline: only on the default branch, only for merge requests, only when certain files changed, or as a **manual** job that waits for someone to click play, which is the usual gate for production. **Artifacts** pass files to later stages, **caches** reuse dependencies between pipelines, and **environments** track what is deployed where. For bigger pipelines, **`extends`** reuses hidden template jobs (names starting with a dot), **`include`** pulls in YAML from other files or projects, **`parallel: matrix`** fans one job out, and **`needs`** lets a job start as soon as the jobs it depends on finish, instead of waiting for the whole stage.
+</En>
+<Ur>
+**GitLab CI/CD** me pipeline ek hi file, repository ki root par **`.gitlab-ci.yml`**, me rehti. Ye **jobs** se banti, aur har job kisi **stage** ki hoti. Stages **tarteeb se** chalti (default me build, test, deploy, ya woh list jo aap `stages:` me likhein), aur ek stage ki saari jobs **parallel** chalti. Job ka `script:` shell commands rakhta. Jobs **GitLab Runner** chalata, jo kisi machine par install agent hai; us ka **executor** tay karta kaise: seedha shell me, Docker container ke andar (`image:` se), ya Kubernetes pods ki tarah. GitLab.com hosted runners deta, aur teams apne register kar sakti. Har job ko **predefined variables** milte jaise `CI_COMMIT_BRANCH`, `CI_DEFAULT_BRANCH`, `CI_PIPELINE_SOURCE` aur `CI_COMMIT_SHORT_SHA`, plus aap ke apne **CI/CD variables**, jo logs me **masked** aur **protected** ho sakte taa ke sirf protected branches dekhein. **`rules:`** tay karte ke job pipeline me shamil ho ya nahi: sirf default branch par, sirf merge requests ke liye, sirf jab khaas files badlein, ya **manual** job jo kisi ke play dabane ka intezar kare, jo production ka aam darwaza hai. **Artifacts** files agli stages ko dete, **caches** pipelines ke darmiyan dependencies dobara istemal karte, aur **environments** track karte ke kya kahan deploy hai. Bari pipelines ke liye **`extends`** chhupi template jobs (dot se shuru naam) dobara istemal karta, **`include`** doosri files ya projects se YAML laata, **`parallel: matrix`** ek job phailata, aur **`needs`** job ko apni zaroori jobs khatam hote hi shuru hone deta, poori stage ka intezar kiye baghair.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Concept | GitLab CI | GitHub Actions equivalent |
+| --- | --- | --- |
+| **Pipeline file** | `.gitlab-ci.yml` (one file) | files in `.github/workflows/` |
+| **Ordering** | `stages:` plus `needs:` | `needs:` |
+| **Unit of work** | job with `script:` | job with steps |
+| **Agent** | GitLab Runner + executor | runner |
+| **Conditions** | `rules:` | `on:` and `if:` |
+| **Reuse** | `extends`, `include`, components | reusable workflows, actions |
+| **Fan-out** | `parallel: matrix` | `strategy: matrix` |
+| **Manual gate** | `when: manual` | environment reviewers |
+
+</En>
+<Ur>
+
+| Concept | GitLab CI | GitHub Actions me barabar |
+| --- | --- | --- |
+| **Pipeline file** | `.gitlab-ci.yml` (ek file) | `.github/workflows/` me files |
+| **Tarteeb** | `stages:` plus `needs:` | `needs:` |
+| **Kaam ki ikaai** | `script:` wali job | steps wali job |
+| **Agent** | GitLab Runner + executor | runner |
+| **Sharait** | `rules:` | `on:` aur `if:` |
+| **Dobara istemal** | `extends`, `include`, components | reusable workflows, actions |
+| **Phailao** | `parallel: matrix` | `strategy: matrix` |
+| **Manual darwaza** | `when: manual` | environment reviewers |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Code, merge requests, pipelines, registry and environments in one product.
+- Runners can be self-hosted easily, including in private networks.
+- Strong reuse features for organisations with many projects.
+
+</En>
+<Ur>
+
+- Code, merge requests, pipelines, registry aur environments ek product me.
+- Runners aasaani se self-host, private networks samet.
+- Bohat se projects wali tanzeemon ke liye mazboot reuse features.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Need | Keyword |
+| --- | --- |
+| run only on the default branch | `rules: - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` |
+| run only for merge requests | `if: $CI_PIPELINE_SOURCE == "merge_request_event"` |
+| run when docs change | `rules: - changes: [docs/**/*]` |
+| production needs a click | `when: manual` |
+| avoid duplicate branch + MR pipelines | `workflow: rules:` |
+| share templates across projects | `include: project:` |
+
+</En>
+<Ur>
+
+| Zaroorat | Keyword |
+| --- | --- |
+| sirf default branch par chalana | `rules: - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` |
+| sirf merge requests ke liye | `if: $CI_PIPELINE_SOURCE == "merge_request_event"` |
+| docs badalne par chalana | `rules: - changes: [docs/**/*]` |
+| production ko click chahiye | `when: manual` |
+| branch + MR ki dohri pipelines se bachna | `workflow: rules:` |
+| projects me templates share | `include: project:` |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+.gitlab-ci.yml
+stages: lint -> test -> build -> deploy        (jobs inside a stage run in parallel)
+lint         python3 -m py_compile
+unit-tests   python3 -m unittest
+package      tar dist/ -> artifacts (expire_in: 1 week)
+deploy-staging     environment: staging     rules: default branch
+deploy-production  environment: production  rules: default branch, when: manual
+```
+
+</En>
+<Ur>
+
+```text
+.gitlab-ci.yml
+stages: lint -> test -> build -> deploy        (jobs inside a stage run in parallel)
+lint         python3 -m py_compile
+unit-tests   python3 -m unittest
+package      tar dist/ -> artifacts (expire_in: 1 week)
+deploy-staging     environment: staging     rules: default branch
+deploy-production  environment: production  rules: default branch, when: manual
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **an assembly line in a factory**.
+
+- The line has **stations in a fixed order** (stages): cutting, welding, painting, packing. A product moves to the next station only when the current one is done.
+- Each station can have **several workers at once** (parallel jobs).
+- The **workers** are the runners. Some work with bare hands (shell executor), some inside a clean booth brought in for each task (Docker executor).
+- The **instruction sheet** (`.gitlab-ci.yml`) says which tasks happen for which order: a sample order skips packing (rules for merge requests), a real order goes all the way.
+- **Shipping** waits for a supervisor's signature (manual job).
+- An express lane lets one part go to painting as soon as **its own** welding is finished, without waiting for every other part (`needs`).
+
+</En>
+<Ur>
+
+**Factory ki assembly line** socheyn.
+
+- Line me **muqarrara tarteeb ke stations** (stages): kaatna, welding, paint, packing. Product agle station par tab jata jab maujooda khatam ho.
+- Har station par **ek waqt me kai workers** ho sakte (parallel jobs).
+- **Workers** runners hain. Kuch khaali haathon kaam karte (shell executor), kuch har kaam ke liye laye gaye saaf booth me (Docker executor).
+- **Hidayat nama** (`.gitlab-ci.yml`) batata ke kis order ke liye kaun se kaam: sample order packing chhorta (merge requests ke rules), asal order aakhir tak jata.
+- **Shipping** supervisor ke dastakhat ka intezar karti (manual job).
+- Express lane ek purze ko **apni** welding khatam hote hi paint par jaane deti, baqi saare purzon ka intezar kiye baghair (`needs`).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **.gitlab-ci.yml** | Pipeline definition file | repository root |
+| **Pipeline** | One run of all selected jobs | pipeline for a commit |
+| **Stage** | Group of jobs that run together | test |
+| **Job** | Script run by a runner | unit-tests |
+| **GitLab Runner** | Agent that executes jobs | shared runner |
+| **Executor** | How a runner runs jobs | shell, docker |
+| **Predefined variable** | Variable GitLab sets | CI_DEFAULT_BRANCH |
+| **rules** | Conditions for adding a job | default branch only |
+| **Artifact** | Files kept from a job | dist/ |
+| **Cache** | Reused dependencies | pip cache |
+| **Manual job** | Waits for a click | deploy-production |
+| **extends** | Inherit from a template job | .python-job |
+| **needs** | Start after specific jobs | build-api |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **.gitlab-ci.yml** | Pipeline ki tareef wali file | repository root |
+| **Pipeline** | Chuni gayi saari jobs ka ek run | commit ki pipeline |
+| **Stage** | Saath chalne wali jobs ka group | test |
+| **Job** | Runner ka chalaya script | unit-tests |
+| **GitLab Runner** | Jobs chalane wala agent | shared runner |
+| **Executor** | Runner jobs kaise chalata | shell, docker |
+| **Predefined variable** | GitLab ka set kiya variable | CI_DEFAULT_BRANCH |
+| **rules** | Job shamil karne ki sharait | sirf default branch |
+| **Artifact** | Job se rakhi files | dist/ |
+| **Cache** | Dobara istemal dependencies | pip cache |
+| **Manual job** | Click ka intezar | deploy-production |
+| **extends** | Template job se wirasat | .python-job |
+| **needs** | Khaas jobs ke baad shuru | build-api |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Tr>
+<En>
+These examples use **gitlab-ci-local**, an open-source tool that runs `.gitlab-ci.yml` on your own machine (`npm install -g gitlab-ci-local`). It is not GitLab itself and doesn't support every feature (for example it ignores `workflow: rules`), but it's a fast way to test pipelines. Jobs without `image:` run in your shell, like a shell executor.
+</En>
+<Ur>
+Ye misaalein **gitlab-ci-local** istemal karti, open-source tool jo `.gitlab-ci.yml` aap ki apni machine par chalata (`npm install -g gitlab-ci-local`). Ye khud GitLab nahi aur har feature support nahi karta (maslan `workflow: rules` nazar andaaz karta), lekin pipelines test karne ka tez tareeqa hai. `image:` ke baghair jobs aap ke shell me chalti, shell executor ki tarah.
+</Ur>
+</Tr>
+
+<Walkthrough>
+
+<Step title="A four-stage pipeline">
+
+<Tr>
+<En>
+This repository has a small module, a test and a pipeline with four stages: lint, test, build and deploy. The build job saves a package as an **artifact**, staging deploys automatically on the default branch, and production is a **manual** job. It first lists the jobs, then runs the pipeline on main.
+</En>
+<Ur>
+Is repository me chhota module, ek test aur chaar stages wali pipeline hai: lint, test, build aur deploy. Build job package ko **artifact** ke tor par mehfooz karti, staging default branch par khud deploy hoti, aur production **manual** job hai. Ye pehle jobs list karta, phir main par pipeline chalata.
+</Ur>
+</Tr>
+
+```bash
+export GIT_AUTHOR_NAME="Jane Doe" GIT_AUTHOR_EMAIL="jane@example.com"
+export GIT_COMMITTER_NAME="Jane Doe" GIT_COMMITTER_EMAIL="jane@example.com"
+git init -q -b main shop && cd shop
+cat > app.py <<'PY'
+def add_vat(amount, rate=0.2):
+    return round(amount * (1 + rate), 2)
+PY
+cat > test_app.py <<'PY'
+import unittest
+from app import add_vat
+class VatTest(unittest.TestCase):
+    def test_vat(self):
+        self.assertEqual(add_vat(10), 12.0)
+PY
+cat > .gitlab-ci.yml <<'YML'
+stages: [lint, test, build, deploy]
+
+variables:
+  APP_NAME: shop
+
+lint:
+  stage: lint
+  script:
+    - python3 -m py_compile app.py
+
+unit-tests:
+  stage: test
+  script:
+    - python3 -m unittest -q 2>&1 | tail -1
+
+package:
+  stage: build
+  script:
+    - mkdir -p dist
+    - tar -czf dist/$APP_NAME-$CI_COMMIT_SHORT_SHA.tar.gz app.py
+    - echo "built $APP_NAME for $CI_COMMIT_BRANCH"
+  artifacts:
+    paths: [dist/]
+    expire_in: 1 week
+
+deploy-staging:
+  stage: deploy
+  environment: staging
+  script:
+    - ls dist | sed 's/-[0-9a-f]*\.tar/-SHA.tar/'
+    - echo "deployed to staging"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+deploy-production:
+  stage: deploy
+  environment: production
+  script:
+    - echo "deployed to production"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+YML
+printf '.gitlab-ci-local/\ndist/\n__pycache__/\n' > .gitignore
+git add . && git commit -qm "Add VAT helper and pipeline"
+quiet() { grep -vE "remote|fallback|finished in|validated in|exported artifacts|^$" | sed 's/ *$//'; }
+gitlab-ci-local --list 2>&1 | quiet
+echo "== pipeline on main"
+gitlab-ci-local 2>&1 | quiet
+```
+
+```text output
+name               description  stage   when        allow_failure  needs
+lint                            lint    on_success  false
+unit-tests                      test    on_success  false
+package                         build   on_success  false
+deploy-staging                  deploy  on_success  false
+deploy-production               deploy  manual      false
+== pipeline on main
+lint              starting shell (lint)
+lint              $ python3 -m py_compile app.py
+unit-tests        starting shell (test)
+unit-tests        $ python3 -m unittest -q 2>&1 | tail -1
+unit-tests        > OK
+package           starting shell (build)
+package           $ mkdir -p dist
+package           $ tar -czf dist/$APP_NAME-$CI_COMMIT_SHORT_SHA.tar.gz app.py
+package           $ echo "built $APP_NAME for $CI_COMMIT_BRANCH"
+package           > built shop for main
+deploy-staging    starting shell (deploy)
+deploy-staging    $ ls dist | sed 's/-[0-9a-f]*\.tar/-SHA.tar/'
+deploy-staging    > shop-SHA.tar.gz
+deploy-staging    $ echo "deployed to staging"
+deploy-staging    > deployed to staging
+ PASS  lint
+ PASS  unit-tests
+ PASS  package
+ PASS  deploy-staging
+deploy-staging environment: { name: staging }
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The list shows five jobs. **deploy-production** has `when: manual`: it's part of the pipeline but waits for someone to press play. In GitLab you'd see it with a play button, and protected environments can restrict who may press it.
+- Stages ran in order: lint, unit-tests, package, deploy-staging. If any job failed, later stages would not start.
+- `package` used predefined variables: `CI_COMMIT_BRANCH` was `main`, and `CI_COMMIT_SHORT_SHA` named the archive (shown as SHA here because it changes with every commit).
+- `deploy-staging` could read `dist/` because the build job declared it as an **artifact**; GitLab passes artifacts from earlier stages to later jobs automatically. `expire_in` keeps storage from growing forever.
+- On a feature branch, both deploy jobs would be skipped, because their `rules` only match the default branch.
+
+</En>
+<Ur>
+
+- List paanch jobs dikhati. **deploy-production** me `when: manual` hai: pipeline ka hissa lekin kisi ke play dabane ka intezar karti. GitLab me ye play button ke saath nazar aati, aur protected environments mehdood kar sakte ke kaun dabaye.
+- Stages tarteeb se chalin: lint, unit-tests, package, deploy-staging. Koi job fail hoti to agli stages shuru na hotin.
+- `package` ne predefined variables istemal kiye: `CI_COMMIT_BRANCH` `main` tha, aur `CI_COMMIT_SHORT_SHA` ne archive ka naam diya (yahan SHA dikhaya kyunke har commit ke saath badalta).
+- `deploy-staging` `dist/` parh saki kyunke build job ne use **artifact** declare kiya; GitLab pichhli stages ke artifacts agli jobs ko khud deta. `expire_in` storage ko hamesha barhne se rokta.
+- Feature branch par dono deploy jobs chhoot jatin, kyunke un ke `rules` sirf default branch se milte.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Templates, matrix and needs">
+
+<Tr>
+<En>
+A larger pipeline for two services. A hidden template `.python-job` holds shared settings, and `unit` extends it and runs as a **parallel matrix** for `api` and `worker`. Each build job **needs** only its own service's tests. The jobs are listed for a push to main and for a merge request, and `--preview` shows the job after `extends` was merged.
+</En>
+<Ur>
+Do services ke liye bari pipeline. Chhupa template `.python-job` mushtarak settings rakhta, aur `unit` ise extend kar ke `api` aur `worker` ke liye **parallel matrix** ki tarah chalti. Har build job ko sirf apni service ke tests ki **zaroorat** hai. Jobs main par push aur merge request ke liye list hoti, aur `--preview` dikhata ke `extends` merge hone ke baad job kaisi dikhti.
+</Ur>
+</Tr>
+
+```bash
+export GIT_AUTHOR_NAME="Jane Doe" GIT_AUTHOR_EMAIL="jane@example.com"
+export GIT_COMMITTER_NAME="Jane Doe" GIT_COMMITTER_EMAIL="jane@example.com"
+git init -q -b main platform && cd platform
+cat > .gitlab-ci.yml <<'YML'
+stages: [test, build, deploy]
+
+.python-job:
+  retry: 1
+  interruptible: true
+  before_script:
+    - echo "setup for $CI_JOB_NAME"
+
+unit:
+  extends: .python-job
+  stage: test
+  parallel:
+    matrix:
+      - SERVICE: [api, worker]
+  script:
+    - echo "unit tests for $SERVICE"
+
+build-api:
+  stage: build
+  needs:
+    - job: unit
+      parallel:
+        matrix:
+          - SERVICE: api
+  script:
+    - echo "image for api"
+
+build-worker:
+  stage: build
+  needs:
+    - job: unit
+      parallel:
+        matrix:
+          - SERVICE: worker
+  script:
+    - echo "image for worker"
+
+deploy:
+  stage: deploy
+  script:
+    - echo "deploy api and worker"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+YML
+printf '.gitlab-ci-local/\n' > .gitignore
+git add . && git commit -qm "Platform pipeline"
+quiet() { grep -vE "remote|fallback|finished in|validated in|^$" | sed 's/ *$//'; }
+echo "== push to main"
+gitlab-ci-local --list 2>&1 | quiet
+git switch -q -c feature/cache
+echo "== merge request from feature/cache"
+gitlab-ci-local --list --variable CI_PIPELINE_SOURCE=merge_request_event 2>&1 | quiet
+echo "== what extends produced for one job"
+gitlab-ci-local --preview 2>&1 | quiet | sed -n '/^unit:/,/^[a-z-]*:$/p' | head -n -1
+```
+
+```text output
+== push to main
+name            description  stage   when        allow_failure  needs
+unit: [api]                  test    on_success  false
+unit: [worker]               test    on_success  false
+build-api                    build   on_success  false          [unit]
+build-worker                 build   on_success  false          [unit]
+deploy                       deploy  on_success  false
+== merge request from feature/cache
+name            description  stage   when        allow_failure  needs
+unit: [api]                  test    on_success  false
+unit: [worker]               test    on_success  false
+build-api                    build   on_success  false          [unit]
+build-worker                 build   on_success  false          [unit]
+== what extends produced for one job
+unit:
+  retry: 1
+  interruptible: true
+  before_script:
+    - echo "setup for $CI_JOB_NAME"
+  stage: test
+  parallel:
+    matrix:
+      - SERVICE:
+          - api
+          - worker
+  script:
+    - echo "unit tests for $SERVICE"
+```
+
+<Happened>
+<Tr>
+<En>
+
+- `parallel: matrix` turned one job definition into two: **unit: [api]** and **unit: [worker]**, which run side by side.
+- On main the pipeline includes **deploy**; for the merge request it doesn't, because deploy's rule only matches the default branch. The same file produces different pipelines depending on context.
+- `build-api` **needs** only `unit: [api]`, so it can start as soon as the api tests pass, even if the worker tests are still running. Without needs, every build job waits for the whole test stage.
+- The preview shows `extends` copied `retry`, `interruptible` and `before_script` from the template into `unit`. Change the template once and every job that extends it changes. Across projects, `include:` and CI/CD components share such templates.
+- In real GitLab you would also add `workflow: rules` so a branch with an open merge request doesn't run two pipelines for the same commit; gitlab-ci-local doesn't evaluate those rules, so they're left out here.
+
+</En>
+<Ur>
+
+- `parallel: matrix` ne ek job ki tareef ko do bana diya: **unit: [api]** aur **unit: [worker]**, jo saath saath chalti.
+- Main par pipeline me **deploy** shamil hai; merge request ke liye nahi, kyunke deploy ka rule sirf default branch se milta. Ek hi file context ke hisaab se mukhtalif pipelines banati.
+- `build-api` ko sirf `unit: [api]` ki **zaroorat** hai, to api tests pass hote hi shuru ho sakti, chahe worker tests abhi chal rahe hon. needs ke baghair har build job poori test stage ka intezar karti.
+- Preview dikhata ke `extends` ne template se `retry`, `interruptible` aur `before_script` `unit` me copy kiye. Template ek dafa badlein aur use extend karne wali har job badal jati. Projects ke darmiyan `include:` aur CI/CD components aise templates share karte.
+- Asal GitLab me aap `workflow: rules` bhi jorte taa ke khule merge request wali branch ek commit ke liye do pipelines na chalaye; gitlab-ci-local ye rules evaluate nahi karta, is liye yahan chhor diye.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Deprecated only/except and copy-paste">
+
+```text
+test-api:    { only: [main, merge_requests], script: [...same 10 lines...] }
+test-worker: { only: [main, merge_requests], script: [...same 10 lines...] }
+```
+
+</Bad>
+<Good title="rules with a template">
+
+```text
+.tests: { rules: [...], before_script: [...] }
+unit:   { extends: .tests, parallel: { matrix: [ { SERVICE: [api, worker] } ] } }
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Secrets visible to every branch">
+
+```text
+DEPLOY_TOKEN set as a plain variable; any branch's job can print it
+```
+
+</Bad>
+<Good title="Protected and masked variables">
+
+```text
+DEPLOY_TOKEN: masked, protected (only protected branches and tags),
+used only by the deploy job on the default branch
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Treating caches as artifacts**: caches are best-effort speedups, artifacts are guaranteed outputs.
+- **Duplicate pipelines** for branch pushes and merge requests without `workflow: rules`.
+- **Everything in one stage chain** when `needs` would let independent work finish sooner.
+- **Rules that forget schedules**, so a nightly pipeline also deploys.
+- **Self-hosted shell runners shared by untrusted projects**: jobs can affect the machine and each other.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Caches ko artifacts samajhna**: caches behtareen koshish wali tezi, artifacts zamanat wale nataij.
+- `workflow: rules` ke baghair branch pushes aur merge requests ki **dohri pipelines**.
+- **Sab kuch ek stage zanjeer me** jab `needs` aazad kaam jaldi khatam karne deta.
+- **Schedules bhoolne wale rules**, taa ke raat ki pipeline bhi deploy kare.
+- **Na-qabil e bharosa projects me shared self-hosted shell runners**: jobs machine aur ek doosre ko mutasir kar sakti.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="How much faster is needs?">
+
+<Tr>
+<En>
+Five jobs across three stages have known durations. Calculate when deploy-api finishes if every stage waits for its slowest job, and when it finishes if each job only waits for what it needs.
+</En>
+<Ur>
+Teen stages me paanch jobs ki muddat maloom hai. Hisaab karein ke deploy-api kab khatam hoti agar har stage apni sab se sust job ka intezar kare, aur kab agar har job sirf apni zaroorat ka intezar kare.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Stages vs needs: how much faster does a DAG make the pipeline?
+jobs = {  # name: (stage, minutes, needs)
+    "unit-api": ("test", 4, []), "unit-worker": ("test", 12, []),
+    "build-api": ("build", 3, ["unit-api"]), "build-worker": ("build", 3, ["unit-worker"]),
+    "deploy-api": ("deploy", 2, ["build-api"]),
+}
+stages = ["test", "build", "deploy"]
+t = 0
+for st in stages:
+    t += max(m for s, m, _ in jobs.values() if s == st)
+print(f"stage by stage: {t} min (each stage waits for its slowest job)")
+
+finish = {}
+for name in sorted(jobs, key=lambda n: stages.index(jobs[n][0])):
+    _, minutes, needs = jobs[name]
+    finish[name] = max((finish[n] for n in needs), default=0) + minutes
+for name, end in finish.items():
+    print(f"  {name:<13} done at {end:>2} min")
+print(f"with needs: deploy-api done at {finish['deploy-api']} min instead of waiting for the worker")
+
+# stage by stage: 17 min (each stage waits for its slowest job)
+#   unit-api      done at  4 min
+#   unit-worker   done at 12 min
+#   build-api     done at  7 min
+#   build-worker  done at 15 min
+#   deploy-api    done at  9 min
+# with needs: deploy-api done at 9 min instead of waiting for the worker
+```
+
+The slow worker tests (12 minutes) hold up the api deploy in a stage-only pipeline. With needs, the api path finishes in 9 minutes, almost half. This is a directed acyclic graph (DAG) pipeline.
+
+</En>
+<Ur>
+
+```text
+# Stages vs needs: how much faster does a DAG make the pipeline?
+jobs = {  # name: (stage, minutes, needs)
+    "unit-api": ("test", 4, []), "unit-worker": ("test", 12, []),
+    "build-api": ("build", 3, ["unit-api"]), "build-worker": ("build", 3, ["unit-worker"]),
+    "deploy-api": ("deploy", 2, ["build-api"]),
+}
+stages = ["test", "build", "deploy"]
+t = 0
+for st in stages:
+    t += max(m for s, m, _ in jobs.values() if s == st)
+print(f"stage by stage: {t} min (each stage waits for its slowest job)")
+
+finish = {}
+for name in sorted(jobs, key=lambda n: stages.index(jobs[n][0])):
+    _, minutes, needs = jobs[name]
+    finish[name] = max((finish[n] for n in needs), default=0) + minutes
+for name, end in finish.items():
+    print(f"  {name:<13} done at {end:>2} min")
+print(f"with needs: deploy-api done at {finish['deploy-api']} min instead of waiting for the worker")
+
+# stage by stage: 17 min (each stage waits for its slowest job)
+#   unit-api      done at  4 min
+#   unit-worker   done at 12 min
+#   build-api     done at  7 min
+#   build-worker  done at 15 min
+#   deploy-api    done at  9 min
+# with needs: deploy-api done at 9 min instead of waiting for the worker
+```
+
+Sust worker tests (12 minute) sirf stages wali pipeline me api deploy rok dete. needs ke saath api ka raasta 9 minute me khatam, taqreeban aadha. Ye directed acyclic graph (DAG) pipeline hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Evaluate rules for different pipelines">
+
+<Tr>
+<En>
+Write a tiny evaluator for GitLab-style rules: the first matching rule decides (`on_success` or `manual`), and no match means the job is not added. List which jobs run for code and docs merge requests, a push to main and a nightly schedule.
+</En>
+<Ur>
+GitLab jaise rules ka chhota evaluator likhein: pehla milne wala rule faisla karta (`on_success` ya `manual`), aur koi na mile to job shamil nahi hoti. List karein ke code aur docs merge requests, main par push aur raat ke schedule ke liye kaun si jobs chalti.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Which jobs run? A small evaluator for GitLab-style rules
+def runs(job_rules, ctx):
+    for rule in job_rules:
+        cond = rule.get("if")
+        if cond is None or cond(ctx):
+            return rule.get("when", "on_success")
+    return "never"
+
+jobs = {
+    "tests":        [{}],
+    "docs-check":   [{"if": lambda c: "docs" in c["changed_dirs"]}],
+    "deploy-stage": [{"if": lambda c: c["branch"] == "main"}],
+    "deploy-prod":  [{"if": lambda c: c["branch"] == "main", "when": "manual"}],
+    "nightly-scan": [{"if": lambda c: c["source"] == "schedule"}],
+}
+pipelines = {
+    "merge request, code only": {"branch": "feature/x", "source": "merge_request_event", "changed_dirs": {"src"}},
+    "merge request, docs":      {"branch": "feature/y", "source": "merge_request_event", "changed_dirs": {"docs"}},
+    "push to main":             {"branch": "main", "source": "push", "changed_dirs": {"src"}},
+    "nightly schedule":         {"branch": "main", "source": "schedule", "changed_dirs": set()},
+}
+for title, ctx in pipelines.items():
+    result = {name: runs(r, ctx) for name, r in jobs.items()}
+    shown = [n + (" (manual)" if w == "manual" else "") for n, w in result.items() if w != "never"]
+    print(f"{title:<25} {', '.join(shown)}")
+
+# merge request, code only  tests
+# merge request, docs       tests, docs-check
+# push to main              tests, deploy-stage, deploy-prod (manual)
+# nightly schedule          tests, deploy-stage, deploy-prod (manual), nightly-scan
+```
+
+The output shows a real bug: the nightly schedule runs on main, so it also deploys to staging and offers a production deploy. Adding a first rule like `if: $CI_PIPELINE_SOURCE == "schedule"` with `when: never` to the deploy jobs fixes it. Simulating rules like this before merging avoids surprises.
+
+</En>
+<Ur>
+
+```text
+# Which jobs run? A small evaluator for GitLab-style rules
+def runs(job_rules, ctx):
+    for rule in job_rules:
+        cond = rule.get("if")
+        if cond is None or cond(ctx):
+            return rule.get("when", "on_success")
+    return "never"
+
+jobs = {
+    "tests":        [{}],
+    "docs-check":   [{"if": lambda c: "docs" in c["changed_dirs"]}],
+    "deploy-stage": [{"if": lambda c: c["branch"] == "main"}],
+    "deploy-prod":  [{"if": lambda c: c["branch"] == "main", "when": "manual"}],
+    "nightly-scan": [{"if": lambda c: c["source"] == "schedule"}],
+}
+pipelines = {
+    "merge request, code only": {"branch": "feature/x", "source": "merge_request_event", "changed_dirs": {"src"}},
+    "merge request, docs":      {"branch": "feature/y", "source": "merge_request_event", "changed_dirs": {"docs"}},
+    "push to main":             {"branch": "main", "source": "push", "changed_dirs": {"src"}},
+    "nightly schedule":         {"branch": "main", "source": "schedule", "changed_dirs": set()},
+}
+for title, ctx in pipelines.items():
+    result = {name: runs(r, ctx) for name, r in jobs.items()}
+    shown = [n + (" (manual)" if w == "manual" else "") for n, w in result.items() if w != "never"]
+    print(f"{title:<25} {', '.join(shown)}")
+
+# merge request, code only  tests
+# merge request, docs       tests, docs-check
+# push to main              tests, deploy-stage, deploy-prod (manual)
+# nightly schedule          tests, deploy-stage, deploy-prod (manual), nightly-scan
+```
+
+Output asal bug dikhata: raat ka schedule main par chalta, to staging par bhi deploy karta aur production deploy pesh karta. Deploy jobs me pehla rule `if: $CI_PIPELINE_SOURCE == "schedule"` `when: never` ke saath jorna ise theek karta. Merge se pehle aise rules simulate karna hairaniyon se bachata.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="How do jobs in the same stage run?">
+<Option>One after another</Option>
+<Option correct>In parallel</Option>
+<Option>Only one per pipeline</Option>
+<Explanation>Stages are sequential; jobs within a stage are parallel.</Explanation>
+</Question>
+<Question q="What decides whether a job is added to a pipeline?">
+<Option>stages</Option>
+<Option correct>rules</Option>
+<Option>artifacts</Option>
+<Explanation>Rules evaluate variables, changes and sources.</Explanation>
+</Question>
+<Question q="What does needs do?">
+<Option>Installs dependencies</Option>
+<Option correct>Lets a job start when specific jobs finish, not the whole stage</Option>
+<Option>Makes a job manual</Option>
+<Explanation>It builds a DAG.</Explanation>
+</Question>
+<Question q="How do you reuse settings from a hidden template job?">
+<Option>include</Option>
+<Option correct>extends</Option>
+<Option>cache</Option>
+<Explanation>extends merges the template into the job.</Explanation>
+</Question>
+<Question q="How should a production deploy token be stored?">
+<Option>In .gitlab-ci.yml</Option>
+<Option correct>As a masked, protected CI/CD variable</Option>
+<Option>In the job log</Option>
+<Explanation>Only protected branches can read it, and logs hide it.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- One .gitlab-ci.yml: stages run in order, jobs in a stage run in parallel.
+- GitLab Runner executes jobs with a shell, Docker or Kubernetes executor.
+- rules with predefined variables decide which jobs run; manual jobs gate production.
+- Artifacts pass outputs, caches speed up installs, environments track deployments.
+- extends, include, parallel matrix and needs keep big pipelines short and fast.
+
+</En>
+<Ur>
+
+- Ek .gitlab-ci.yml: stages tarteeb se, ek stage ki jobs parallel.
+- GitLab Runner jobs shell, Docker ya Kubernetes executor se chalata.
+- Predefined variables wale rules tay karte kaun si jobs chalein; manual jobs production ka darwaza.
+- Artifacts nataij aage dete, caches installs tez karte, environments deployments track karte.
+- extends, include, parallel matrix aur needs bari pipelines chhoti aur tez rakhte.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about GitLab CI">
+
+**workflow rules.** Decide whether a pipeline is created at all, commonly to run merge request pipelines instead of branch pipelines when an MR is open.
+
+**Merge trains.** Queue merge requests and test each one on top of the ones ahead, like GitHub's merge queue.
+
+**CI/CD components and the catalog.** Versioned, reusable pipeline pieces published for other projects to include.
+
+**Child and multi-project pipelines.** `trigger:` starts a separate pipeline, useful for monorepos or deploying another project.
+
+**OIDC ID tokens.** `id_tokens:` lets jobs get short-lived cloud credentials instead of storing keys.
+
+**Validation.** The pipeline editor and CI Lint in GitLab check syntax and show the merged configuration.
+
+</DeepDive>
+
+<DeepDive title="Real world: the 40-minute pipeline">
+
+A monorepo with six services ran every job in four stages for every change. A typo fix in one service waited 40 minutes for all services' tests.
+
+The team added `rules: changes:` so each service's jobs only run when its folder changes, used `needs` so each service's build follows only its own tests, and moved shared setup into an included template.
+
+What changed:
+
+1. A typical merge request pipeline dropped to 8 minutes.
+2. Runner usage fell sharply, so self-hosted runner costs dropped.
+3. Pipeline changes now happen in one shared template instead of six copies.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Protected variables and environments** keep deploy credentials away from unreviewed branches.
+- **Masked variables** hide values in logs, but don't rely on masking alone; scripts can still leak secrets in other forms.
+- **Isolate runners**: use ephemeral Docker or Kubernetes executors rather than shared shell runners for untrusted code.
+- **Pin included templates** to a tag or commit when including from other projects.
+- **Use GitLab's security scanning templates** (SAST, dependency and secret detection) in merge request pipelines.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="How are stages and jobs related in GitLab CI?">
+Each job belongs to a stage. Stages run in order and jobs within the same stage run in parallel; needs can let jobs start before their whole previous stage finishes.
+</QA>
+
+<QA q="What is a GitLab Runner executor?">
+The way a runner executes jobs: directly in a shell, in a Docker container from the job's image, in Kubernetes pods, or other options like virtual machines.
+</QA>
+
+<QA q="What is the difference between artifacts and cache?">
+Artifacts are job outputs that are stored and passed to later jobs or downloaded; cache is a best-effort store of dependencies reused between pipelines to save time.
+</QA>
+
+<QA q="How do you make a job run only on the default branch?">
+Use rules with if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH, optionally adding when: manual for production deploys.
+</QA>
+
+<QA q="How do you reduce duplication across many GitLab projects?">
+Put shared jobs into templates or CI/CD components, include them from a central project pinned to a version, and use extends and variables to customise them.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name=".gitlab-ci.yml">Pipeline definition file.</Term>
+  <Term name="Pipeline">Run of selected jobs.</Term>
+  <Term name="Stage">Ordered group of jobs.</Term>
+  <Term name="Job">Script executed by a runner.</Term>
+  <Term name="GitLab Runner">Job execution agent.</Term>
+  <Term name="Executor">Runner execution method.</Term>
+  <Term name="Predefined variable">Variable set by GitLab.</Term>
+  <Term name="rules">Job inclusion conditions.</Term>
+  <Term name="workflow rules">Pipeline creation conditions.</Term>
+  <Term name="Artifact">Stored job output.</Term>
+  <Term name="Cache">Reused dependencies.</Term>
+  <Term name="Manual job">Job started by a click.</Term>
+  <Term name="extends">Template inheritance.</Term>
+  <Term name="include">Import external YAML.</Term>
+  <Term name="needs">Job-level dependency.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add a cache for pip to the first pipeline.
+2. Add a docs job with `rules: changes:` and test it with gitlab-ci-local.
+3. Move `.python-job` into a separate file and use `include: local:`.
+4. Run the manual job with `gitlab-ci-local --manual deploy-production`.
+5. Fix the schedule bug from the second challenge in a real pipeline.
+
+</DeepDive>
+
+Next: **Jenkins**: the long-standing self-hosted automation server and its Jenkinsfile pipelines.
