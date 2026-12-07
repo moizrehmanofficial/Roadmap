@@ -1,0 +1,788 @@
+---
+title: "Threat Hunting"
+summary: "Detection rules only catch what someone thought to write a rule for. Threat hunting is the proactive search for attackers who are already inside and haven't triggered an alert, starting from a hypothesis about how they would behave and testing it against data. Learn from zero the hunting loop (hypothesis, data, investigation, findings, new detections), where hypotheses come from (threat intelligence, ATT&CK, recent incidents, gaps in coverage), common techniques (searching, stacking and least-frequency analysis, baselining, timing analysis, clustering), the data hunters need, how to document hunts and turn them into automated detections, and how hunting differs from incident response. Then hunt for command-and-control beaconing in a day of connections from 40 laptops by measuring timing regularity, set aside an approved updater and find one laptop calling a domain every 300 seconds. Next stack startup entries across the fleet to find a single disguised persistence entry. Includes spotting DNS tunnelling with entropy and writing up a hunt so it becomes a detection. Verified with Python 3.13."
+level: intermediate
+minutes: 35
+prerequisites: ["Threat Intelligence", "SIEM Fundamentals"]
+tags: ["security", "SOC", "threat hunting", "detection", "blue team"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Alerts are **reactive**: they fire when activity matches a rule someone already wrote. Skilled attackers avoid known patterns, so some intrusions run for weeks without a single alert. **Threat hunting** is the **proactive**, human-led search for those intruders. It starts with a **hypothesis**, a testable statement about attacker behaviour, such as "an implant on one of our laptops is calling home at regular intervals" or "an attacker added persistence through startup entries". Hypotheses come from **threat intelligence** (what do groups targeting us do?), **MITRE ATT&CK** techniques we can't yet detect, recent **incidents** and new vulnerabilities. Hunters then gather the right **data** (proxy, DNS, EDR process and persistence telemetry, authentication logs) and use techniques that make the abnormal stand out: **searching** for specific artefacts, **stacking** (counting how often each value appears across many hosts and studying the rarest, also called **least-frequency analysis**), **baselining** normal behaviour and measuring deviations, **timing analysis** to find machine-like regularity, and **clustering** similar activity. A hunt ends one of three ways: it finds an intrusion and hands over to **incident response**; it finds misconfigurations or risky behaviour worth fixing; or it finds nothing, which is still useful because it raises confidence and reveals visibility gaps. Every hunt should be **documented** and, where possible, turned into an **automated detection**, so the next time the same behaviour happens an alert fires without a human searching. Mature teams follow models like **PEAK** or the hunting maturity model, measuring hunts by what they improve, not by how many incidents they find.
+</En>
+<Ur>
+Alerts **rad-e-amal** wale hain: tab chalte jab activity kisi ke pehle likhe rule se mile. Mahir hamla awar jaane namoonon se bachte, isliye kuch dakhal andaziyan ek bhi alert ke baghair hafton chalti hain. **Threat hunting** un ghuspaithiyon ki **pesh qadmi**, insaan ki rehnumai wali talash hai. Ye ek **hypothesis** se shuru hota, hamla awar ke rawaiye ke baare me test ho sakne wala bayan, jaise "hamare kisi laptop par implant baqaida waqfon par ghar call kar raha hai" ya "hamla awar ne startup entries se persistence jori". Hypotheses **threat intelligence** (hamein nishana banane wale giroh kya karte?), MITRE ATT&CK ki woh techniques jo hum abhi nahi pakar sakte, haaliya **incidents** aur nayi kamzoriyon se aate. Phir hunters sahi **data** (proxy, DNS, EDR process aur persistence telemetry, authentication logs) jama karte aur aisi techniques istemal karte jo ghair mamooli ko numayan karein: khaas artefacts ke liye **search**, **stacking** (bohat se hosts par har value kitni dafa aati gin kar sab se kam wali dekhna, jise **least-frequency analysis** bhi kehte), aam rawaiye ki **baseline** bana kar farq naapna, machine jaisi baqaidagi dhoondne ke liye **timing analysis**, aur milti julti activity ki **clustering**. Hunt teen tareeqon me se ek par khatam hota: dakhal andazi milti aur **incident response** ko di jati; ghalat configurations ya khatarnak rawaiya milta jo theek karne layak ho; ya kuch nahi milta, jo phir bhi mufeed hai kyunke itminan barhata aur nazar ke khala dikhata. Har hunt **document** hona chahiye aur jahan mumkin ho **automated detection** me badalna chahiye, taa ke agli dafa wahi rawaiya ho to insaan ke dhoondhe baghair alert chale. Pukhta teams **PEAK** ya hunting maturity model jaise models par chalti, hunts ko is se naapti ke woh kya behtar karte, is se nahi ke kitne incidents milte.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Technique | Idea | Example |
+| --- | --- | --- |
+| **Searching** | look for specific artefacts | a known malicious file name |
+| **Stacking / least frequency** | count values across hosts, study the rarest | startup entries on 1 of 40 laptops |
+| **Baselining** | define normal, measure deviation | user downloads 10x their usual volume |
+| **Timing analysis** | find machine-like regularity | connection every 300 s all day |
+| **Clustering** | group similar activity, inspect outliers | unusual command-line groups |
+| **Entropy and length** | spot random-looking strings | DNS tunnelling subdomains |
+
+</En>
+<Ur>
+
+| Technique | Khayal | Misaal |
+| --- | --- | --- |
+| **Searching** | khaas artefacts dhoondna | jaana malicious file name |
+| **Stacking / least frequency** | hosts par values ginna, sab se kam dekhna | 40 me se 1 laptop par startup entry |
+| **Baselining** | aam tay karna, farq naapna | user ka mamool se 10 guna download |
+| **Timing analysis** | machine jaisi baqaidagi dhoondna | din bhar har 300 s par connection |
+| **Clustering** | milti activity group, alag wale dekhna | ghair mamooli command-line groups |
+| **Entropy aur length** | random lagne wale strings pakarna | DNS tunnelling subdomains |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Attackers who avoid known patterns produce no alerts.
+- Hunting shortens how long intruders stay unnoticed.
+- Each hunt improves detections and reveals missing data.
+
+</En>
+<Ur>
+
+- Jaane namoonon se bachne wale hamla awar koi alert nahi banate.
+- Hunting ghuspaithiyon ke be-khabar rehne ka arsa chhota karti.
+- Har hunt detections behtar karta aur ghayab data dikhata.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Hypothesis source | Example hypothesis |
+| --- | --- |
+| Threat intelligence | DEMO-SPIDER uses service accounts over SSH; check service account logons |
+| ATT&CK gap | we can't detect scheduled task persistence; stack scheduled tasks |
+| Recent incident | phishing hit finance; hunt for the same sender and attachments everywhere |
+| New vulnerability | VPN flaw announced; look for exploitation patterns before the patch date |
+| Anomaly | DNS volume doubled; hunt for tunnelling |
+
+</En>
+<Ur>
+
+| Hypothesis ka source | Misaali hypothesis |
+| --- | --- |
+| Threat intelligence | DEMO-SPIDER SSH par service accounts istemal karta; service account logons check |
+| ATT&CK gap | scheduled task persistence nahi pakar sakte; scheduled tasks stack karein |
+| Haaliya incident | phishing ne finance ko nishana banaya; har jagah wahi sender aur attachments dhoondein |
+| Nayi kamzori | VPN khaami ka elaan; patch ki tareekh se pehle exploitation ke namoone dekhein |
+| Ghair mamooli | DNS volume dugna; tunnelling ka shikar |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+1. hypothesis : "an implant calls home at regular intervals" (ATT&CK T1071.001)
+2. data       : proxy logs for all laptops, 24 hours or more
+3. analyse    : per host and destination, measure timing regularity; set aside approved software
+4. investigate: the outliers -> process on the host, domain age, other hosts contacting it
+5. outcome    : incident, hygiene fix, or nothing found (record visibility gaps)
+6. automate   : turn the method into a scheduled detection; document the hunt
+```
+
+</En>
+<Ur>
+
+```text
+1. hypothesis : "an implant calls home at regular intervals" (ATT&CK T1071.001)
+2. data       : proxy logs for all laptops, 24 hours or more
+3. analyse    : per host and destination, measure timing regularity; set aside approved software
+4. investigate: the outliers -> process on the host, domain age, other hosts contacting it
+5. outcome    : incident, hygiene fix, or nothing found (record visibility gaps)
+6. automate   : turn the method into a scheduled detection; document the hunt
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a park ranger looking for poachers**.
+
+- The **alarm fence** catches anyone who cuts through it (**alerts**). Clever poachers walk around it.
+- So rangers go out on patrol with a **theory**: "poachers come at dawn through the eastern river valley" (**hypothesis**).
+- They look for things that don't fit the normal pattern: footprints where no ranger walks, a campfire in a place nobody camps (**stacking and least frequency**), a vehicle that passes the same spot every night at exactly 3 a.m. (**timing analysis**).
+- If they find a camp, they call the response team (**incident response**). If they find nothing, they note that the eastern valley has no cameras (**visibility gap**).
+- When a patrol finds a reliable sign, they install a camera there so next time it's caught automatically (**hunt becomes a detection**).
+
+</En>
+<Ur>
+
+**Shikariyon ko dhoondne wala park ranger** socheyn.
+
+- **Alarm wali baar** har us shakhs ko pakarti jo use kaate (**alerts**). Hoshiyar shikari us ke gird chalte.
+- Isliye rangers ek **nazariye** ke saath gasht par jate: "shikari subah sawere mashriqi darya ki wadi se aate" (**hypothesis**).
+- Woh aisi cheezen dhoondte jo aam namoone me fit na hon: aise qadmon ke nishan jahan koi ranger nahi chalta, aisi jagah alao jahan koi camp nahi karta (**stacking aur least frequency**), aisi gari jo har raat bilkul 3 baje usi jagah se guzarti (**timing analysis**).
+- Agar camp mile to response team bulate (**incident response**). Kuch na mile to note karte ke mashriqi wadi me cameras nahi (**visibility gap**).
+- Jab gasht ko qabil-e-bharosa nishani mile, wahan camera laga dete taa ke agli dafa khudkar pakra jaye (**hunt detection ban jata**).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Threat hunting** | Proactive search for undetected threats | weekly hunts |
+| **Hypothesis** | Testable statement about attacker behaviour | implant beacons |
+| **Beaconing** | Malware calling its server at intervals | every 300 s |
+| **Jitter** | Variation in beacon timing | 2.8% |
+| **Stacking** | Counting values across many hosts | autoruns per host |
+| **Least-frequency analysis** | Studying the rarest values | 1 of 40 hosts |
+| **Baseline** | Description of normal behaviour | usual logon hours |
+| **Persistence** | How attackers survive reboots | Run key, cron job |
+| **Masquerading** | Disguising malware as legitimate | svch0st.exe |
+| **Entropy** | Measure of randomness in a string | 4.37 bits |
+| **DNS tunnelling** | Hiding data in DNS queries | random subdomains |
+| **Visibility gap** | Missing data that limits hunting | no DNS logs |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Threat hunting** | Na pakre khatron ki pesh qadmi talash | haftawar hunts |
+| **Hypothesis** | Hamla awar ke rawaiye ka test ho sakne wala bayan | implant beacon karta |
+| **Beaconing** | Malware ka waqfon se apne server ko call | har 300 s |
+| **Jitter** | Beacon timing me farq | 2.8% |
+| **Stacking** | Bohat se hosts par values ginna | har host ke autoruns |
+| **Least-frequency analysis** | Sab se kam values ka mutala | 40 me se 1 host |
+| **Baseline** | Aam rawaiye ki tafseel | mamool ke logon ghante |
+| **Persistence** | Hamla awar reboot ke baad kaise bachte | Run key, cron job |
+| **Masquerading** | Malware ko jaiz dikhana | svch0st.exe |
+| **Entropy** | String me be-tarteebi ka paimana | 4.37 bits |
+| **DNS tunnelling** | DNS queries me data chhupana | random subdomains |
+| **Visibility gap** | Hunting rokne wala ghayab data | DNS logs nahi |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Hunt for beaconing">
+
+<Tr>
+<En>
+**Hypothesis**: an implant on one of our laptops calls its server at regular intervals (ATT&CK T1071.001). `make_conns.py` simulates a day of proxy data for 40 laptops: irregular human browsing during work hours, an approved vendor updater that checks in every hour on every laptop, and, on one machine, an implant calling a domain roughly every 300 seconds with a little random jitter, all day and night. `beacon_hunt.py` groups connections by host and destination, computes the gaps between them, and ranks pairs by the **coefficient of variation** (standard deviation of gaps divided by their mean): low means machine-like regularity. The approved updater is set aside.
+</En>
+<Ur>
+**Hypothesis**: hamare kisi laptop par implant baqaida waqfon par apne server ko call karta (ATT&CK T1071.001). `make_conns.py` 40 laptops ke ek din ka proxy data simulate karti: kaam ke ghanton me be-tarteeb insaani browsing, ek manzoor vendor updater jo har laptop par har ghante check karta, aur ek machine par implant jo din raat taqreeban har 300 second par thore random jitter ke saath ek domain ko call karta. `beacon_hunt.py` connections ko host aur destination se group karti, un ke darmiyan waqfe hisaab karti, aur joron ko **coefficient of variation** (waqfon ka standard deviation taqseem un ka ausat) se tarteeb deti: kam ka matlab machine jaisi baqaidagi. Manzoor updater alag rakha jata.
+</Ur>
+</Tr>
+
+```bash
+cat > make_conns.py <<'EOF'
+# One day of outbound connections (proxy log summary): normal browsing plus one host beaconing
+import csv, random
+random.seed(42)
+rows = []
+for host in [f"laptop-{n}" for n in range(100, 140)]:
+    t = 8 * 3600
+    while t < 18 * 3600:                                   # humans: bursty, irregular
+        t += random.expovariate(1 / 240)
+        rows.append((host, random.choice(["www.google.com", "outlook.office365.com", "news.example.org",
+                                          "cdn.jsdelivr.net", "github.com"]), int(t)))
+t = 0
+while t < 86_400:                                          # implant: every ~300 s with small jitter, all day
+    t += 300 + random.uniform(-15, 15)
+    rows.append(("laptop-114", "cdn-update.example.net", int(t)))
+for host in [f"laptop-{n}" for n in range(100, 140)]:     # a legitimate updater: every hour, exactly
+    for h in range(24):
+        rows.append((host, "update.vendor.example", h * 3600 + 17))
+csv.writer(open("conns.csv", "w")).writerows(sorted(rows, key=lambda r: r[2]))
+print("connections:", len(rows))
+EOF
+cat > beacon_hunt.py <<'EOF'
+# Hypothesis: an implant calls home at regular intervals. Find host->destination pairs with very regular timing.
+import csv, statistics
+from collections import defaultdict
+times = defaultdict(list)
+for host, dest, t in csv.reader(open("conns.csv")):
+    times[(host, dest)].append(int(t))
+KNOWN_GOOD = {"update.vendor.example"}                     # documented, approved updater
+results = []
+for (host, dest), ts in times.items():
+    if len(ts) < 20:
+        continue
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    mean, sd = statistics.mean(gaps), statistics.pstdev(gaps)
+    results.append((sd / mean, host, dest, len(ts), mean))  # coefficient of variation: low = machine-like
+results.sort()
+approved = [r for r in results if r[2] in KNOWN_GOOD]
+rest = [r for r in results if r[2] not in KNOWN_GOOD]
+print(f"pairs analysed: {len(results)}, set aside as approved updater: {len(approved)}")
+print("most regular remaining pairs (lowest jitter first):")
+for cv, host, dest, n, mean in rest[:3]:
+    print(f"  {host:<11} -> {dest:<24} {n:>3} conns, every {mean:5.0f} s, jitter {cv:6.1%}")
+EOF
+python3 make_conns.py && python3 beacon_hunt.py
+```
+
+```text output
+connections: 7326
+pairs analysed: 239, set aside as approved updater: 40
+most regular remaining pairs (lowest jitter first):
+  laptop-114  -> cdn-update.example.net   288 conns, every   300 s, jitter   2.8%
+  laptop-129  -> cdn.jsdelivr.net          26 conns, every  1387 s, jitter  55.2%
+  laptop-123  -> news.example.org          38 conns, every   935 s, jitter  63.5%
+```
+
+<Happened>
+<Tr>
+<En>
+
+- Out of 239 host-destination pairs, 40 were the **approved updater**, perfectly regular (it connects at exactly the same second each hour). Without knowing it's legitimate, it would have topped the list 40 times. Knowing your environment is half of hunting.
+- Among the rest, **laptop-114 to cdn-update.example.net** stood out completely: 288 connections, one every **300 seconds**, with **2.8%** jitter. The next most regular pair had 55% jitter, which is what human browsing looks like.
+- 288 connections over 24 hours means it ran **all night**, when nobody was using the laptop. That's another strong signal.
+- This is the same domain the threat intelligence feed flagged. The hunt would hand over to incident response: which process on laptop-114 makes these connections, since when, and does any other host talk to that domain?
+- Real implants add more jitter to hide, so hunters combine timing with other features: connection count, bytes sent, time of day and domain age.
+
+</En>
+<Ur>
+
+- 239 host-destination joron me se 40 **manzoor updater** the, bilkul baqaida (ye har ghante bilkul usi second par connect karta). Ye jaane baghair ke jaiz hai, ye list me 40 dafa sab se upar hota. Apne mahol ko jaanna hunting ka aadha hai.
+- Baqi me **laptop-114 se cdn-update.example.net** poori tarah numayan tha: 288 connections, har **300 second** par ek, **2.8%** jitter ke saath. Agla sab se baqaida jora 55% jitter rakhta, jo insaani browsing jaisa lagta.
+- 24 ghanton me 288 connections ka matlab ye **poori raat** chala, jab koi laptop istemal nahi kar raha tha. Ye ek aur mazboot ishara hai.
+- Ye wahi domain hai jise threat intelligence feed ne nishan zad kiya. Hunt incident response ko diya jata: laptop-114 par kaun sa process ye connections banata, kab se, aur kya koi aur host us domain se baat karta?
+- Asal implants chhupne ke liye zyada jitter jorte, isliye hunters timing ko doosri khasoosiyat se milate: connections ki tadad, bheje bytes, din ka waqt aur domain ki umar.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Stack persistence across the fleet">
+
+<Tr>
+<En>
+**Hypothesis**: an attacker added a startup entry so their tool survives reboots (ATT&CK T1547.001). `autoruns.py` builds the startup entries for 40 laptops: the standard company software on all of them, Zoom on six, Spotify on one, and on laptop-114 an entry called `WindowsUpdateSvc` pointing to `svch0st.exe` in a user's AppData folder. It **stacks** them, counting how many hosts have each entry, and prints the three least common.
+</En>
+<Ur>
+**Hypothesis**: hamla awar ne startup entry jori taa ke us ka tool reboots ke baad bache (ATT&CK T1547.001). `autoruns.py` 40 laptops ki startup entries banati: sab par company ka standard software, chhe par Zoom, ek par Spotify, aur laptop-114 par `WindowsUpdateSvc` naam ki entry jo ek user ke AppData folder me `svch0st.exe` ki taraf ishara karti. Ye inhe **stack** karti, gin kar ke har entry kitne hosts par hai, aur teen sab se kam aam wali print karti.
+</Ur>
+</Tr>
+
+```bash
+cat > autoruns.py <<'EOF'
+# Hypothesis: the attacker added persistence. Stack startup entries across all 40 laptops and look at the rare ones.
+import random
+from collections import Counter
+random.seed(3)
+COMMON = ["OneDrive -> C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe",
+          "SecurityHealth -> C:\\Windows\\System32\\SecurityHealthSystray.exe",
+          "Teams -> C:\\Program Files\\Teams\\ms-teams.exe",
+          "AcmeVPN -> C:\\Program Files\\AcmeVPN\\vpnui.exe"]
+fleet = {f"laptop-{n}": list(COMMON) for n in range(100, 140)}
+for host in random.sample(sorted(fleet), 6):
+    fleet[host].append("Zoom -> C:\\Users\\Public\\Zoom\\bin\\Zoom.exe")            # some users installed Zoom
+fleet["laptop-131"].append("Spotify -> C:\\Users\\mortiz\\AppData\\Roaming\\Spotify\\Spotify.exe")
+fleet["laptop-114"].append("WindowsUpdateSvc -> C:\\Users\\jlee\\AppData\\Roaming\\wupd\\svch0st.exe")
+
+stack = Counter(entry for entries in fleet.values() for entry in entries)
+print(f"{len(fleet)} hosts, {sum(stack.values())} startup entries, {len(stack)} distinct")
+print("least common entries:")
+for entry, n in sorted(stack.items(), key=lambda x: x[1])[:3]:
+    hosts = [h for h, e in fleet.items() if entry in e]
+    print(f"  {n:>2} host(s)  {entry}")
+    if n == 1:
+        print(f"            on {hosts[0]}")
+EOF
+python3 autoruns.py
+```
+
+```text output
+40 hosts, 168 startup entries, 7 distinct
+least common entries:
+   1 host(s)  WindowsUpdateSvc -> C:\Users\jlee\AppData\Roaming\wupd\svch0st.exe
+            on laptop-114
+   1 host(s)  Spotify -> C:\Users\mortiz\AppData\Roaming\Spotify\Spotify.exe
+            on laptop-131
+   6 host(s)  Zoom -> C:\Users\Public\Zoom\bin\Zoom.exe
+```
+
+<Happened>
+<Tr>
+<En>
+
+- 168 entries collapsed into just **7 distinct** values. Instead of reviewing 168 lines, the hunter reviews the rare ones at the bottom of the stack.
+- Two entries appear on a single host. Rarity alone isn't guilt: **Spotify** in a user's AppData is a common personal install. The other entry is different on every count: a name pretending to be a Windows service, a file named **svch0st.exe** (zero instead of "o", imitating `svchost.exe`), running from a user's **AppData\Roaming** folder where real Windows components never live. That's classic **masquerading**.
+- It's on **laptop-114** again, the beaconing host. Two independent hunts pointing at the same machine make the case very strong.
+- Stacking works for almost anything: services, scheduled tasks, installed drivers, browser extensions, parent-child process pairs, user agents. It needs one thing: data collected the same way from every host.
+- A good follow-up detection: alert on new startup entries whose executable is in a user-writable folder and whose name imitates a Windows binary.
+
+</En>
+<Ur>
+
+- 168 entries sirf **7 alag** values me simat gayin. 168 lines dekhne ke bajaye hunter stack ke neeche ki kam wali dekhta.
+- Do entries ek hi host par hain. Sirf kam hona jurm nahi: user ke AppData me **Spotify** aam zaati install hai. Doosri entry har lehaz se mukhtalif hai: Windows service banne ka dawa karta naam, **svch0st.exe** naam ki file ("o" ki jagah sifar, `svchost.exe` ki naqal), user ke **AppData\Roaming** folder se chalti jahan asal Windows components kabhi nahi rehte. Ye purani **masquerading** hai.
+- Ye phir **laptop-114** par hai, beaconing wala host. Do alag hunts ka ek hi machine ki taraf ishara case ko bohat mazboot banata.
+- Stacking taqreeban har cheez par chalti: services, scheduled tasks, installed drivers, browser extensions, parent-child process jore, user agents. Ise ek cheez chahiye: har host se ek hi tareeqe se jama kiya data.
+- Achhi agli detection: aisi nayi startup entries par alert jin ka executable user ke likhne layak folder me ho aur naam Windows binary ki naqal kare.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Hunting without a hypothesis">
+
+```text
+"let's look through the logs and see if anything looks weird"
+-> hours of scrolling, no clear result, nothing documented
+```
+
+</Bad>
+<Good title="Hypothesis, method, outcome">
+
+```text
+hypothesis: implant beacons over HTTPS (T1071.001)
+data: 24 h proxy logs, all laptops; method: timing regularity per host and destination
+outcome: 1 finding escalated, 1 approved updater documented, new scheduled detection
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Rare means malicious">
+
+```text
+Spotify on 1 host -> "malware!" -> laptop wiped
+```
+
+</Bad>
+<Good title="Rare means look closer">
+
+```text
+rare entry -> check path, signer, name, hash reputation, creation time, user
+Spotify: signed, normal path -> benign
+svch0st.exe: unsigned, AppData, imitates a Windows name -> escalate
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Hunting only with IOCs** from feeds, which is matching, not hunting.
+- **Not recording negative results**, so the same hunt is repeated blindly.
+- **Never automating findings**, so every hunt starts from zero.
+- **Ignoring visibility gaps** discovered during a hunt.
+- **Hunting with data from only some hosts**, which makes stacking misleading.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- Feeds ke **sirf IOCs se hunting**, jo milana hai, hunting nahi.
+- **Manfi nataij record na karna**, taa ke wahi hunt andhe dohraya jaye.
+- **Findings kabhi automate na karna**, taa ke har hunt sifar se shuru ho.
+- Hunt ke dauran mile **visibility gaps nazar andaaz karna**.
+- **Sirf kuch hosts ke data se hunting**, jo stacking ko gumrah kun banata.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Hunt for DNS tunnelling">
+
+<Tr>
+<En>
+**Hypothesis**: data is leaving through DNS queries (ATT&CK T1071.004). For each query, measure the length and Shannon entropy of the first label, flag labels longer than 15 characters with entropy above 3.5 bits, and count the parent domains receiving them.
+</En>
+<Ur>
+**Hypothesis**: data DNS queries ke zariye bahar ja raha hai (ATT&CK T1071.004). Har query ke pehle label ki lambai aur Shannon entropy naapein, 15 characters se lambe aur 3.5 bits se zyada entropy wale labels nishan zad karein, aur unhe paane wale parent domains ginein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+import math
+from collections import Counter
+
+# Hypothesis: data is leaving through DNS. Look for long, random-looking subdomains.
+queries = ["www.google.com", "outlook.office365.com", "login.microsoftonline.com", "github.com",
+           "a9f3k2m8q1z7x4c6v0b5n2.t.example-dns.net", "q7w2e9r4t1y8u3i6o0p5a2.t.example-dns.net",
+           "z1x9c8v7b6n5m4l3k2j1h0.t.example-dns.net", "static.cdn.example.org", "mail.acme.example"]
+
+def entropy(s):
+    counts = Counter(s)
+    return abs(sum(c / len(s) * math.log2(c / len(s)) for c in counts.values()))
+
+for q in queries:
+    label = q.split(".")[0]
+    flag = "SUSPICIOUS" if len(label) > 15 and entropy(label) > 3.5 else ""
+    print(f"{q:<44} first label {len(label):>2} chars, entropy {entropy(label):.2f} {flag}")
+parents = Counter(".".join(q.split(".")[-3:]) for q in queries if entropy(q.split(".")[0]) > 3.5 and len(q.split(".")[0]) > 15)
+print("parent domains receiving random-looking labels:", dict(parents))
+
+# www.google.com                               first label  3 chars, entropy 0.00
+# outlook.office365.com                        first label  7 chars, entropy 2.13
+# login.microsoftonline.com                    first label  5 chars, entropy 2.32
+# github.com                                   first label  6 chars, entropy 2.58
+# a9f3k2m8q1z7x4c6v0b5n2.t.example-dns.net     first label 22 chars, entropy 4.37 SUSPICIOUS
+# q7w2e9r4t1y8u3i6o0p5a2.t.example-dns.net     first label 22 chars, entropy 4.37 SUSPICIOUS
+# z1x9c8v7b6n5m4l3k2j1h0.t.example-dns.net     first label 22 chars, entropy 4.37 SUSPICIOUS
+# static.cdn.example.org                       first label  6 chars, entropy 2.25
+# mail.acme.example                            first label  4 chars, entropy 2.00
+# parent domains receiving random-looking labels: {'t.example-dns.net': 3}
+```
+
+Real tunnels encode stolen data in labels like these, so one parent domain receives a stream of unique random names. CDNs and some security products also use long random labels, so check the parent domain before escalating.
+
+</En>
+<Ur>
+
+```text
+import math
+from collections import Counter
+
+# Hypothesis: data is leaving through DNS. Look for long, random-looking subdomains.
+queries = ["www.google.com", "outlook.office365.com", "login.microsoftonline.com", "github.com",
+           "a9f3k2m8q1z7x4c6v0b5n2.t.example-dns.net", "q7w2e9r4t1y8u3i6o0p5a2.t.example-dns.net",
+           "z1x9c8v7b6n5m4l3k2j1h0.t.example-dns.net", "static.cdn.example.org", "mail.acme.example"]
+
+def entropy(s):
+    counts = Counter(s)
+    return abs(sum(c / len(s) * math.log2(c / len(s)) for c in counts.values()))
+
+for q in queries:
+    label = q.split(".")[0]
+    flag = "SUSPICIOUS" if len(label) > 15 and entropy(label) > 3.5 else ""
+    print(f"{q:<44} first label {len(label):>2} chars, entropy {entropy(label):.2f} {flag}")
+parents = Counter(".".join(q.split(".")[-3:]) for q in queries if entropy(q.split(".")[0]) > 3.5 and len(q.split(".")[0]) > 15)
+print("parent domains receiving random-looking labels:", dict(parents))
+
+# www.google.com                               first label  3 chars, entropy 0.00
+# outlook.office365.com                        first label  7 chars, entropy 2.13
+# login.microsoftonline.com                    first label  5 chars, entropy 2.32
+# github.com                                   first label  6 chars, entropy 2.58
+# a9f3k2m8q1z7x4c6v0b5n2.t.example-dns.net     first label 22 chars, entropy 4.37 SUSPICIOUS
+# q7w2e9r4t1y8u3i6o0p5a2.t.example-dns.net     first label 22 chars, entropy 4.37 SUSPICIOUS
+# z1x9c8v7b6n5m4l3k2j1h0.t.example-dns.net     first label 22 chars, entropy 4.37 SUSPICIOUS
+# static.cdn.example.org                       first label  6 chars, entropy 2.25
+# mail.acme.example                            first label  4 chars, entropy 2.00
+# parent domains receiving random-looking labels: {'t.example-dns.net': 3}
+```
+
+Asal tunnels chori data aise labels me encode karti, isliye ek parent domain ko munfarid random naamon ka silsila milta. CDNs aur kuch security products bhi lambe random labels istemal karte, isliye escalate karne se pehle parent domain check karein.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Document a hunt">
+
+<Tr>
+<En>
+Write up the beaconing hunt as a structured record: ID, hypothesis, ATT&CK techniques, data used, method, findings, false positives and the new detection it produced. Print it so it could be pasted into a hunt library.
+</En>
+<Ur>
+Beaconing hunt ko muntazam record ki shakal me likhein: ID, hypothesis, ATT&CK techniques, istemal hua data, tareeqa, findings, false positives aur us se bani nayi detection. Ise print karein taa ke hunt library me chipkaya ja sake.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Record a hunt so it can be repeated and turned into a detection
+hunt = {
+    "id": "HUNT-2026-12-01",
+    "hypothesis": "An implant on a laptop calls home at regular intervals over HTTPS",
+    "attack": "T1071.001 Application Layer Protocol: Web, T1029 Scheduled Transfer",
+    "data": "proxy logs, 24 hours, 40 laptops",
+    "method": "per host and destination, jitter = stdev(gaps) / mean(gaps); review pairs under 10%",
+    "findings": ["laptop-114 -> cdn-update.example.net every 300 s, jitter 2.8% (escalated INC-311)"],
+    "false_positives": ["update.vendor.example hourly updater, approved"],
+    "new_detection": "daily scheduled search: jitter < 10%, >= 50 connections, destination not on allow-list",
+}
+for key, value in hunt.items():
+    if isinstance(value, list):
+        print(f"{key}:")
+        for v in value:
+            print(f"  - {v}")
+    else:
+        print(f"{key}: {value}")
+
+# id: HUNT-2026-12-01
+# hypothesis: An implant on a laptop calls home at regular intervals over HTTPS
+# attack: T1071.001 Application Layer Protocol: Web, T1029 Scheduled Transfer
+# data: proxy logs, 24 hours, 40 laptops
+# method: per host and destination, jitter = stdev(gaps) / mean(gaps); review pairs under 10%
+# findings:
+#   - laptop-114 -> cdn-update.example.net every 300 s, jitter 2.8% (escalated INC-311)
+# false_positives:
+#   - update.vendor.example hourly updater, approved
+# new_detection: daily scheduled search: jitter < 10%, >= 50 connections, destination not on allow-list
+```
+
+A hunt library lets anyone repeat a hunt next quarter, shows leadership what hunting delivered, and makes sure each successful method ends as an automated detection.
+
+</En>
+<Ur>
+
+```text
+# Record a hunt so it can be repeated and turned into a detection
+hunt = {
+    "id": "HUNT-2026-12-01",
+    "hypothesis": "An implant on a laptop calls home at regular intervals over HTTPS",
+    "attack": "T1071.001 Application Layer Protocol: Web, T1029 Scheduled Transfer",
+    "data": "proxy logs, 24 hours, 40 laptops",
+    "method": "per host and destination, jitter = stdev(gaps) / mean(gaps); review pairs under 10%",
+    "findings": ["laptop-114 -> cdn-update.example.net every 300 s, jitter 2.8% (escalated INC-311)"],
+    "false_positives": ["update.vendor.example hourly updater, approved"],
+    "new_detection": "daily scheduled search: jitter < 10%, >= 50 connections, destination not on allow-list",
+}
+for key, value in hunt.items():
+    if isinstance(value, list):
+        print(f"{key}:")
+        for v in value:
+            print(f"  - {v}")
+    else:
+        print(f"{key}: {value}")
+
+# id: HUNT-2026-12-01
+# hypothesis: An implant on a laptop calls home at regular intervals over HTTPS
+# attack: T1071.001 Application Layer Protocol: Web, T1029 Scheduled Transfer
+# data: proxy logs, 24 hours, 40 laptops
+# method: per host and destination, jitter = stdev(gaps) / mean(gaps); review pairs under 10%
+# findings:
+#   - laptop-114 -> cdn-update.example.net every 300 s, jitter 2.8% (escalated INC-311)
+# false_positives:
+#   - update.vendor.example hourly updater, approved
+# new_detection: daily scheduled search: jitter < 10%, >= 50 connections, destination not on allow-list
+```
+
+Hunt library kisi ko bhi agli sehmahi hunt dohrane deti, leadership ko dikhati ke hunting ne kya diya, aur yaqeeni banati ke har kamyab tareeqa automated detection par khatam ho.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="How is hunting different from alert triage?">
+<Option>It uses different tools only</Option>
+<Option correct>It proactively searches for threats no alert has caught, starting from a hypothesis</Option>
+<Option>It only uses IOCs</Option>
+<Explanation>Triage reacts; hunting goes looking.</Explanation>
+</Question>
+<Question q="What does a low coefficient of variation in connection gaps suggest?">
+<Option>Human browsing</Option>
+<Option correct>Machine-like regular timing, such as beaconing</Option>
+<Option>A slow network</Option>
+<Explanation>Implants and updaters call at regular intervals.</Explanation>
+</Question>
+<Question q="What is stacking?">
+<Option>Encrypting logs</Option>
+<Option correct>Counting how often values appear across hosts and studying the rarest</Option>
+<Option>Adding more rules</Option>
+<Explanation>Also called least-frequency analysis.</Explanation>
+</Question>
+<Question q="Why was svch0st.exe suspicious beyond being rare?">
+<Option>It was large</Option>
+<Option correct>It imitated a Windows name and ran from a user's AppData folder</Option>
+<Option>It was signed</Option>
+<Explanation>Masquerading plus an unusual path.</Explanation>
+</Question>
+<Question q="What should happen after a successful hunt?">
+<Option>Nothing</Option>
+<Option correct>Hand findings to IR, document the hunt and turn the method into a detection</Option>
+<Option>Delete the data</Option>
+<Explanation>Hunts should improve automated detection.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Hunting is proactive and hypothesis-driven: look for attackers no alert has caught.
+- Hypotheses come from threat intelligence, ATT&CK gaps, incidents and anomalies.
+- Use stacking, baselines, timing analysis and entropy to make the abnormal stand out.
+- Know what's approved, and treat rare as a reason to look closer, not as proof.
+- Document every hunt, including empty ones, and turn findings into detections.
+
+</En>
+<Ur>
+
+- Hunting pesh qadmi aur hypothesis par mabni hai: woh hamla awar dhoondein jinhe kisi alert ne nahi pakra.
+- Hypotheses threat intelligence, ATT&CK gaps, incidents aur ghair mamooli cheezon se aate.
+- Ghair mamooli ko numayan karne ke liye stacking, baselines, timing analysis aur entropy istemal karein.
+- Jaanein kya manzoor hai, aur kam hone ko gehri nazar ki wajah samjhein, saboot nahi.
+- Har hunt document karein, khali wale bhi, aur findings ko detections me badlein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about hunting">
+
+**PEAK framework.** Splunk's PEAK describes hypothesis-driven, baseline (exploratory) and model-assisted hunts, each with prepare, execute and act phases.
+
+**Hunting maturity model.** Ranges from relying only on alerts, through using IOCs, to creating new analytics and automating most successful hunts.
+
+**Beacon analysis tools.** Open-source tools such as RITA analyse Zeek network logs for beaconing, long connections and DNS tunnelling.
+
+**Jupyter notebooks** are popular for hunts: queries, analysis and notes in one repeatable document.
+
+**Purple teaming.** Red team simulations of specific techniques give hunters real examples to search for and validate their methods.
+
+</DeepDive>
+
+<DeepDive title="Real world: the quiet implant">
+
+A company's SOC had no open alerts for weeks. A new hunter ran a beaconing hunt over 30 days of proxy logs as a training exercise.
+
+Among the regular connections, after setting aside known software, was one server calling a cloud-hosted domain every 15 minutes with about 10% jitter. EDR on that server had been disabled during a performance investigation months earlier and never re-enabled. The implant had been there for 47 days.
+
+What came out of it:
+
+1. Incident response contained the server and found the initial entry through an unpatched VPN.
+2. A daily beaconing detection was added to the SIEM.
+3. An alert was created for any server whose EDR agent stops reporting for more than an hour.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Collect consistently** across all hosts; hunting depends on comparable data.
+- **Maintain allow-lists** of approved software and its behaviour.
+- **Protect hunting data access**, since it's rich and sensitive.
+- **Schedule hunts** from threat intelligence and coverage gaps, not just when there's time.
+- **Report outcomes** as improvements: new detections, closed gaps, fixed misconfigurations.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is threat hunting?">
+A proactive, human-led search for threats that have evaded existing detections, typically starting from a hypothesis about attacker behaviour and testing it against telemetry.
+</QA>
+
+<QA q="How would you hunt for command-and-control beaconing?">
+Group outbound connections by host and destination over a long window, measure timing regularity, connection counts and data volumes, set aside known software, and investigate regular, persistent connections to unusual or young domains, including which process makes them.
+</QA>
+
+<QA q="What is stacking and when is it useful?">
+Counting how often each value occurs across many systems, such as autoruns, services or process names, and examining the rarest. It's useful when attacker artefacts are unique while normal configurations repeat across the fleet.
+</QA>
+
+<QA q="What if a hunt finds nothing?">
+Document the hypothesis, data and method, note any visibility gaps found, consider turning the method into a detection anyway, and record the increased confidence for that technique.
+</QA>
+
+<QA q="Where do hunting hypotheses come from?">
+Threat intelligence about relevant adversaries, ATT&CK techniques without detection coverage, lessons from incidents and red team exercises, new vulnerabilities, and anomalies seen in metrics.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Threat hunting">Proactive search for hidden threats.</Term>
+  <Term name="Hypothesis">Testable statement guiding a hunt.</Term>
+  <Term name="Beaconing">Periodic callbacks to a server.</Term>
+  <Term name="Jitter">Variation in beacon timing.</Term>
+  <Term name="Coefficient of variation">Standard deviation divided by mean.</Term>
+  <Term name="Stacking">Counting values across systems.</Term>
+  <Term name="Least-frequency analysis">Focusing on rare values.</Term>
+  <Term name="Baseline">Model of normal behaviour.</Term>
+  <Term name="Persistence">Surviving reboots.</Term>
+  <Term name="Masquerading">Disguising malware as legitimate.</Term>
+  <Term name="Entropy">Randomness measure.</Term>
+  <Term name="DNS tunnelling">Data hidden in DNS traffic.</Term>
+  <Term name="Visibility gap">Missing data for detection.</Term>
+  <Term name="Hunt library">Record of hunts and methods.</Term>
+  <Term name="PEAK">Hunting framework.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add more jitter (plus or minus 30%) to the implant and see whether the hunt still finds it.
+2. Add bytes sent per connection and look for small, constant sizes.
+3. Stack running processes on your own Linux machines with `ps -eo comm | sort | uniq -c | sort -n`.
+4. Run RITA on sample Zeek logs from a public dataset.
+5. Write three hypotheses for a company that runs an online shop on AWS.
+
+</DeepDive>
+
+Next: **The Incident Response Lifecycle**: what to do, step by step, once an attack is confirmed.
