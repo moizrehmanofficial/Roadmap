@@ -1,0 +1,787 @@
+---
+title: "Threat Modeling a Real Web App"
+summary: "This lesson puts the whole threat modeling toolkit to work on one small but real application, the way a team would during development: build the inventory of entry points from the code itself, ask STRIDE questions where trust changes, record threats with decisions, fix them, and prove the fixes with tests that keep running in CI. Learn from zero how to scope a session, combine a DFD, STRIDE and an attack-tree view, work from the code instead of a stale diagram, write threats as testable statements, and turn the model into a register and a prioritised backlog that lives in the repository. Then introspect a FastAPI notes API to list its routes with authentication and object-ID status, revealing an unauthenticated delete, an unchecked object ID and an admin export without a role check. Next fix the app and run one test per threat against both versions: five failures in version 1, six passes in version 2. Includes generating the threat register table and ordering the remaining backlog by risk reduced per day of effort. Verified with FastAPI and Python 3.13."
+level: intermediate
+minutes: 35
+prerequisites: ["Attack Trees", "API Security (OWASP API Top 10)"]
+tags: ["security", "threat modeling", "STRIDE", "AppSec", "testing"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Threat modeling pays off when it's part of normal development rather than a separate ceremony. For a real web app, the process fits into a sprint. **Scope** the session to what's changing (a new API, a new integration) and bring the developers who wrote it. **Model what exists**: start from the code and deployment, not just memory, by listing **entry points** (every route, its method, whether it requires authentication, whether it takes an object ID, whether it changes data), plus data stores and third parties, and sketch a DFD with trust boundaries. **Ask STRIDE questions** at each entry point and boundary: can someone call this without logging in (spoofing)? Can user A reach user B's object (disclosure, tampering)? Is the role checked on admin functions (elevation)? Are changes logged (repudiation)? Can large or repeated requests exhaust resources (denial of service)? Use an **attack-tree** view for the one or two goals that matter most (read everyone's notes). Write each threat as a **testable statement** ("Alice cannot read Bob's note"), give it an ID, a decision and an owner, and turn mitigations into code changes. Then answer "did we do a good job?" with **tests**: one test per threat, run in CI, so the protection can't silently disappear in a later refactor. The output is not a document in a drawer but a **threat register next to the code**, a set of regression tests and a short backlog ordered by risk reduced per unit of effort, revisited whenever the design changes.
+</En>
+<Ur>
+Threat modeling tab faida deti jab ye alag rasm ke bajaye aam development ka hissa ho. Asal web app ke liye process ek sprint me fit hota. Session ka **scope** us cheez tak rakhein jo badal rahi (nayi API, nayi integration) aur likhne wale developers ko layein. **Jo mojood hai use model karein**: sirf yaaddasht se nahi, code aur deployment se shuru karein, **entry points** list kar ke (har route, us ka method, authentication zaroori hai ya nahi, object ID leta ya nahi, data badalta ya nahi), aur data stores aur third parties, aur trust boundaries ke saath DFD ka khaka banayen. Har entry point aur boundary par **STRIDE sawal poochein**: kya koi bina login ise bula sakta (spoofing)? Kya user A user B ke object tak pohanch sakta (disclosure, tampering)? Kya admin functions par role check hota (elevation)? Kya tabdeeliyan log hoti (repudiation)? Kya bari ya bar bar requests wasail khatam kar sakti (denial of service)? Sab se ahem ek do maqasid (sab ke notes parhna) ke liye **attack-tree** nazar istemal karein. Har threat ko **test ho sakne wale bayan** ki tarah likhein ("Alice Bob ka note nahi parh sakti"), ID, faisla aur owner dein, aur mitigations ko code tabdeeliyon me badlein. Phir "kya hum ne achha kaam kiya?" ka jawab **tests** se dein: har threat ka ek test, CI me chalta, taa ke baad ki refactor me hifazat khamoshi se ghayab na ho. Natija daraaz me rakha document nahi balke **code ke saath threat register**, regression tests ka set aur mehnat ki har ikai par ghataye gaye khatre se tarteeb di chhoti backlog hai, jo design badalne par dobara dekhi jati.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Step | Question | Output |
+| --- | --- | --- |
+| **Scope** | what's changing and who knows it? | session plan, attendees |
+| **Inventory** | which entry points, stores, third parties exist? | route list from the code, DFD |
+| **STRIDE at entry points** | what can go wrong at each? | candidate threats |
+| **Attack tree for key goals** | what's the cheapest path to the worst outcome? | prioritised paths |
+| **Decide** | mitigate, eliminate, transfer or accept? | threat register with owners |
+| **Verify** | does each mitigation work and stay working? | one CI test per threat |
+
+</En>
+<Ur>
+
+| Qadam | Sawal | Natija |
+| --- | --- | --- |
+| **Scope** | kya badal raha aur kaun jaanta? | session plan, shirkat karne wale |
+| **Inventory** | kaun se entry points, stores, third parties mojood? | code se route list, DFD |
+| **Entry points par STRIDE** | har ek par kya ghalat ho sakta? | ummeedwar threats |
+| **Ahem maqasid ka attack tree** | bad tareen natije ka sab se sasta raasta? | tarjeehi raaste |
+| **Faisla** | mitigate, eliminate, transfer ya accept? | owners ke saath threat register |
+| **Tasdeeq** | kya har mitigation chalti aur chalti rehti? | har threat ka ek CI test |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Code-derived inventories catch routes nobody remembered to draw.
+- Threats written as tests can't quietly regress.
+- A register in the repository changes with the code it describes.
+
+</En>
+<Ur>
+
+- Code se bani inventories woh routes pakarti jinhe banana kisi ko yaad na raha.
+- Tests ki shakal me likhe threats khamoshi se wapas nahi bigar sakte.
+- Repository me register us code ke saath badalta jise ye bayan karta.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Entry point property | First STRIDE question |
+| --- | --- |
+| No authentication | S: should anyone really be able to call this? |
+| Takes an object ID | I/T: is ownership checked on the server? |
+| Admin or bulk function | E: is the role checked? D: is it rate limited? |
+| Changes data | R: is it audit-logged with user and time? |
+| Accepts uploads or large bodies | D: size limits? T: content validated? |
+| Calls a third party | S/T: is the response authenticated and validated? |
+
+</En>
+<Ur>
+
+| Entry point ki khasoosiyat | Pehla STRIDE sawal |
+| --- | --- |
+| Authentication nahi | S: kya waqai koi bhi ise bula sake? |
+| Object ID leta | I/T: kya server par malkiyat check hoti? |
+| Admin ya bulk function | E: kya role check hota? D: kya rate limit hai? |
+| Data badalta | R: kya user aur waqt ke saath audit log hota? |
+| Uploads ya bari body leta | D: size ki hadd? T: mawad validate? |
+| Third party ko bulata | S/T: kya jawab authenticate aur validate hota? |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+docs/threat-model/
+  dfd.json            # elements, flows, trust boundaries (generated diagram in CI)
+  register.md         # ID | STRIDE | entry point | threat | mitigation | verification
+tests/security/
+  test_threats.py     # one test per threat ID, runs in CI on every pull request
+pull request template:
+  [ ] new entry point, store or third party?  -> update dfd.json and register.md
+```
+
+</En>
+<Ur>
+
+```text
+docs/threat-model/
+  dfd.json            # elements, flows, trust boundaries (generated diagram in CI)
+  register.md         # ID | STRIDE | entry point | threat | mitigation | verification
+tests/security/
+  test_threats.py     # one test per threat ID, runs in CI on every pull request
+pull request template:
+  [ ] new entry point, store or third party?  -> update dfd.json and register.md
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a building safety inspection before opening day**.
+
+- The inspector walks the actual building, not just the architect's drawing, and lists every door, including the one builders added last week (**inventory from the code**).
+- At each door they ask the same questions: who can open it, does it lock, is there a log of who came in, can a crowd block it (**STRIDE at each entry point**).
+- For the vault, they think like a thief and trace every way in (**attack tree for the key goal**).
+- Every finding becomes a work order, and after the fix the inspector tries the door again (**mitigation and verification**).
+- Smoke alarms are tested regularly, not just once, because things break later (**tests in CI**).
+
+</En>
+<Ur>
+
+**Khulne ke din se pehle imarat ki safety inspection** socheyn.
+
+- Inspector sirf architect ki drawing nahi, asal imarat me chalta, aur har darwaza list karta, pichhle hafte builders ka joda hua bhi (**code se inventory**).
+- Har darwaze par wahi sawal: kaun khol sakta, kya band hota, kya andar aane walon ka log hai, kya bheer ise rok sakti (**har entry point par STRIDE**).
+- Vault ke liye woh chor ki tarah soch kar andar aane ka har raasta dhoondta (**ahem maqsad ke liye attack tree**).
+- Har finding work order banti, aur fix ke baad inspector darwaza dobara aazmata (**mitigation aur tasdeeq**).
+- Smoke alarms baqaidagi se test hote, sirf ek dafa nahi, kyunke cheezen baad me tootti (**CI me tests**).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Entry point** | Place where input enters the system | DELETE /notes/{id} |
+| **Route introspection** | Reading routes and dependencies from the framework | app.routes |
+| **Object-level authorization** | Checking the caller owns the object | owner check |
+| **Threat statement** | Threat written so it can be tested | Alice cannot read Bob's note |
+| **Threat ID** | Stable identifier linking register and tests | TM-3 |
+| **Security regression test** | Test that keeps a mitigation working | test_threats.py |
+| **Threat register** | Table of threats, mitigations, verification | register.md |
+| **Audit log** | Record of who changed what, when | AUDIT list |
+| **Definition of done** | Conditions before work is complete | threat tests pass |
+| **Risk per effort** | Prioritisation by value and cost | 16 risk/day |
+| **Design review** | Point where threat modeling happens | pull request checklist |
+| **Living threat model** | Model updated with the code | repo docs |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Entry point** | Jahan input system me dakhil hota | DELETE /notes/{id} |
+| **Route introspection** | Framework se routes aur dependencies parhna | app.routes |
+| **Object-level authorization** | Check ke caller object ka malik | owner check |
+| **Threat statement** | Test ho sakne wala likha threat | Alice Bob ka note nahi parh sakti |
+| **Threat ID** | Register aur tests jorne wala mustaqil pehchan | TM-3 |
+| **Security regression test** | Mitigation chalti rakhne wala test | test_threats.py |
+| **Threat register** | Threats, mitigations, tasdeeq ki table | register.md |
+| **Audit log** | Kis ne kya kab badla ka record | AUDIT list |
+| **Definition of done** | Kaam mukammal hone se pehle sharait | threat tests paas |
+| **Risk per effort** | Qeemat aur kharch se tarjeeh | 16 risk/day |
+| **Design review** | Jahan threat modeling hoti | pull request checklist |
+| **Living threat model** | Code ke saath update hone wala model | repo docs |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Build the entry-point inventory from the code">
+
+<Tr>
+<En>
+`notes_app.py` is version 1 of a small team notes API, written quickly. Rather than trust a diagram, `route_model.py` **introspects** the FastAPI app: for every route it reads the HTTP method, the path, whether the `current_user` dependency (authentication) is attached, and whether the path takes an object ID. From those facts it generates the first STRIDE questions for each entry point.
+</En>
+<Ur>
+`notes_app.py` chhoti team notes API ka version 1 hai, jaldi me likha. Diagram par bharose ke bajaye `route_model.py` FastAPI app ki **introspection** karti: har route ka HTTP method, path, `current_user` dependency (authentication) juri hai ya nahi, aur path object ID leta ya nahi parhti. Un haqaiq se ye har entry point ke pehle STRIDE sawal banati.
+</Ur>
+</Tr>
+
+```bash
+export UV_EXCLUDE_NEWER=2025-06-01T00:00:00Z
+uv venv -q --python 3.13 .venv 2>/dev/null; uv pip install -q --python .venv "fastapi==0.115.12" "httpx==0.28.1"
+cat > notes_app.py <<'EOF'
+# "Acme Notes": a small team notes API, version 1 as first written
+from fastapi import Depends, FastAPI, Header, HTTPException
+
+app = FastAPI()
+USERS = {"tok-alice": {"name": "alice", "role": "member"}, "tok-ops": {"name": "ops", "role": "admin"}}
+NOTES = {1: {"owner": "alice", "text": "Q4 plan"}, 2: {"owner": "bob", "text": "salary review"}}
+
+def current_user(authorization: str = Header()):
+    user = USERS.get(authorization.removeprefix("Bearer "))
+    if not user: raise HTTPException(401)
+    return user
+
+@app.get("/health")
+def health(): return {"ok": True}
+
+@app.get("/notes/{note_id}")
+def read_note(note_id: int, user=Depends(current_user)):
+    return NOTES[note_id]
+
+@app.post("/notes")
+def create_note(body: dict, user=Depends(current_user)):
+    NOTES[max(NOTES) + 1] = {"owner": user["name"], "text": body["text"]}
+    return {"id": max(NOTES)}
+
+@app.delete("/notes/{note_id}")
+def delete_note(note_id: int):
+    NOTES.pop(note_id); return {"deleted": note_id}
+
+@app.get("/admin/export")
+def export_all(user=Depends(current_user)):
+    return NOTES
+EOF
+cat > route_model.py <<'EOF'
+# Step 1 of a real threat model: build the inventory of entry points straight from the code
+from fastapi.routing import APIRoute
+from notes_app import app
+print(f"{'method':<7} {'path':<18} {'auth':<5} {'object id':<10} first STRIDE questions")
+for r in app.routes:
+    if not isinstance(r, APIRoute): continue
+    deps = {d.call.__name__ for d in r.dependant.dependencies}
+    auth = "yes" if "current_user" in deps else "NO"
+    has_id = "{" in r.path
+    qs = []
+    if auth == "NO" and r.path != "/health": qs.append("S: anyone can call this")
+    if has_id: qs.append("I/T: can user A reach user B's object?")
+    if r.path.startswith("/admin"): qs.append("E: is the role checked?")
+    if list(r.methods)[0] in ("POST", "DELETE"): qs.append("R: is the change audit-logged?")
+    print(f"{list(r.methods)[0]:<7} {r.path:<18} {auth:<5} {'yes' if has_id else 'no':<10} {'; '.join(qs) or '-'}")
+EOF
+.venv/bin/python route_model.py
+```
+
+```text output
+method  path               auth  object id  first STRIDE questions
+GET     /health            NO    no         -
+GET     /notes/{note_id}   yes   yes        I/T: can user A reach user B's object?
+POST    /notes             yes   no         R: is the change audit-logged?
+DELETE  /notes/{note_id}   NO    yes        S: anyone can call this; I/T: can user A reach user B's object?; R: is the change audit-logged?
+GET     /admin/export      yes   no         E: is the role checked?
+```
+
+<Happened>
+<Tr>
+<En>
+
+- **DELETE /notes/{note_id}** has **no authentication** at all: anyone on the internet can delete any note. The developer forgot one `Depends`. It's exactly the kind of thing a hand-drawn diagram would show as "authenticated API" and miss.
+- **GET /notes/{note_id}** requires a login but takes an object ID; the question "can Alice reach Bob's note?" needs an answer from the code, and in version 1 there's no ownership check.
+- **/admin/export** is authenticated, but nothing in the route says only admins may call it: an elevation-of-privilege question.
+- **POST** and **DELETE** change data, so each raises a repudiation question: is there an audit trail?
+- `/health` is deliberately public and gets no questions. The inventory is generated, so it can run in CI and flag any new unauthenticated route for review.
+
+</En>
+<Ur>
+
+- **DELETE /notes/{note_id}** par **koi authentication nahi**: internet par koi bhi kisi bhi note ko delete kar sakta. Developer ek `Depends` bhool gaya. Bilkul aisi cheez jise haath se bana diagram "authenticated API" dikhata aur chhor deta.
+- **GET /notes/{note_id}** login maangta lekin object ID leta; sawal "kya Alice Bob ke note tak pohanch sakti?" ka jawab code se chahiye, aur version 1 me malkiyat ka check nahi.
+- **/admin/export** authenticated hai, lekin route me kuch nahi kehta ke sirf admins bula sakte: elevation-of-privilege ka sawal.
+- **POST** aur **DELETE** data badalte, isliye har ek repudiation ka sawal uthata: kya audit trail hai?
+- `/health` jaan boojh kar public hai aur koi sawal nahi paata. Inventory khud banti, isliye CI me chal kar har naye unauthenticated route ko review ke liye nishan zad kar sakti.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Fix the threats and prove it with tests">
+
+<Tr>
+<En>
+The team wrote each threat as a **testable statement** with an ID and a STRIDE letter. Version 2 adds ownership checks on read and delete, authentication and an **audit log** on delete, and an admin role check on export; the diff shows exactly those lines. `threat_tests.py` runs the same six tests against both versions, resetting the data before each test.
+</En>
+<Ur>
+Team ne har threat ko ID aur STRIDE harf ke saath **test ho sakne wale bayan** ki tarah likha. Version 2 read aur delete par malkiyat ke checks, delete par authentication aur **audit log**, aur export par admin role check jorta; diff bilkul wahi lines dikhata. `threat_tests.py` wahi chhe tests dono versions par chalati, har test se pehle data reset karte hue.
+</Ur>
+</Tr>
+
+```bash
+sed -e 's/^def read_note(note_id: int, user=Depends(current_user)):/def read_note(note_id: int, user=Depends(current_user)):\n    if NOTES.get(note_id, {}).get("owner") != user["name"]: raise HTTPException(404)/' \
+    -e 's/^def delete_note(note_id: int):/def delete_note(note_id: int, user=Depends(current_user)):\n    if NOTES.get(note_id, {}).get("owner") != user["name"]: raise HTTPException(404)\n    AUDIT.append((user["name"], "delete", note_id))/' \
+    -e 's/^def export_all(user=Depends(current_user)):/def export_all(user=Depends(current_user)):\n    if user["role"] != "admin": raise HTTPException(403)/' \
+    -e 's/^NOTES = /AUDIT = []\nNOTES = /' notes_app.py > notes_app_v2.py
+cat > threat_tests.py <<'EOF'
+# Question 4, "did we do a good job?": one test per threat from the model, run against both versions
+import copy, importlib, sys
+from fastapi.testclient import TestClient
+ALICE = {"Authorization": "Bearer tok-alice"}
+OPS = {"Authorization": "Bearer tok-ops"}
+
+def run(module):
+    m = importlib.import_module(module); start = copy.deepcopy(m.NOTES); c = TestClient(m.app)
+    def reset(): m.NOTES.clear(); m.NOTES.update(copy.deepcopy(start))
+    tests = {
+        "TM-1 (I) Alice cannot read Bob's note":      lambda: c.get("/notes/2", headers=ALICE).status_code == 404,
+        "TM-2 (S) delete without a token is refused":  lambda: c.delete("/notes/1").status_code in (401, 422),
+        "TM-3 (T) Alice cannot delete Bob's note":     lambda: c.delete("/notes/2", headers=ALICE).status_code == 404,
+        "TM-4 (E) member cannot export everything":    lambda: c.get("/admin/export", headers=ALICE).status_code == 403,
+        "TM-5 (E) admin can still export":             lambda: c.get("/admin/export", headers=OPS).status_code == 200,
+        "TM-6 (R) Alice's own delete is audit-logged": lambda: c.delete("/notes/1", headers=ALICE).status_code == 200
+                                                               and getattr(m, "AUDIT", [None])[-1] == ("alice", "delete", 1),
+    }
+    print(f"--- {module}")
+    for name, test in tests.items():
+        reset()
+        try: ok = test()
+        except Exception: ok = False
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+for mod in sys.argv[1:]: run(mod)
+EOF
+echo "--- the fixes (diff v1 -> v2)"; diff notes_app.py notes_app_v2.py | grep '^>' 
+.venv/bin/python threat_tests.py notes_app notes_app_v2
+```
+
+```text output
+--- the fixes (diff v1 -> v2)
+> AUDIT = []
+>     if NOTES.get(note_id, {}).get("owner") != user["name"]: raise HTTPException(404)
+> def delete_note(note_id: int, user=Depends(current_user)):
+>     if NOTES.get(note_id, {}).get("owner") != user["name"]: raise HTTPException(404)
+>     AUDIT.append((user["name"], "delete", note_id))
+>     if user["role"] != "admin": raise HTTPException(403)
+--- notes_app
+  FAIL  TM-1 (I) Alice cannot read Bob's note
+  FAIL  TM-2 (S) delete without a token is refused
+  FAIL  TM-3 (T) Alice cannot delete Bob's note
+  FAIL  TM-4 (E) member cannot export everything
+  PASS  TM-5 (E) admin can still export
+  FAIL  TM-6 (R) Alice's own delete is audit-logged
+--- notes_app_v2
+  PASS  TM-1 (I) Alice cannot read Bob's note
+  PASS  TM-2 (S) delete without a token is refused
+  PASS  TM-3 (T) Alice cannot delete Bob's note
+  PASS  TM-4 (E) member cannot export everything
+  PASS  TM-5 (E) admin can still export
+  PASS  TM-6 (R) Alice's own delete is audit-logged
+```
+
+<Happened>
+<Tr>
+<En>
+
+- Version 1 failed **five of six** tests: Alice could read Bob's salary note, anyone could delete notes without a token, Alice could delete Bob's note, a member could export everything, and deletions left no trace.
+- Version 2 passed **all six**, with about six lines of change. Most threat-model fixes are small when found early; the same bugs found in production would mean an incident, a notification and a post-incident review.
+- **TM-5** checks that the fix didn't break the legitimate use: the admin can still export. Security tests should prove the right people keep access, not only that the wrong people lose it.
+- These tests now belong in CI. If a future refactor drops the owner check or the role check, the build fails with the threat ID in the name, which points straight back to the register and the reasoning.
+- Returning **404** for other people's notes (instead of 403) avoids confirming that a note with that ID exists.
+
+</En>
+<Ur>
+
+- Version 1 chhe me se **paanch** tests me fail hua: Alice Bob ka salary note parh sakti thi, koi bhi bina token notes delete kar sakta tha, Alice Bob ka note delete kar sakti thi, member sab export kar sakta tha, aur deletions koi nishan nahi chhorti thin.
+- Version 2 ne **chhe ke chhe** paas kiye, taqreeban chhe lines ki tabdeeli se. Zyada tar threat-model fixes jaldi milne par chhote hote; production me mile wahi bugs ka matlab incident, ittila aur post-incident review hota.
+- **TM-5** check karta ke fix ne jaiz istemal nahi tora: admin ab bhi export kar sakta. Security tests ko sabit karna chahiye ke sahi log rasai rakhein, sirf ye nahi ke ghalat log kho dein.
+- Ye tests ab CI ka hissa hain. Agar aainda refactor owner check ya role check gira de, build naam me threat ID ke saath fail hota, jo seedha register aur wajah ki taraf ishara karta.
+- Doosron ke notes ke liye **404** lautana (403 ke bajaye) ye tasdeeq karne se bachata ke us ID ka note mojood hai.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Modelling the design you meant to build">
+
+```text
+diagram from the kickoff meeting: "all APIs require authentication"
+reality: DELETE /notes/{id} has no auth dependency
+```
+
+</Bad>
+<Good title="Modelling the system you actually have">
+
+```text
+generate the entry-point inventory from the code in CI;
+flag new unauthenticated or ID-taking routes for a quick threat review
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Register without verification">
+
+```text
+TM-1 IDOR on notes | mitigation: owner check | status: done (trust me)
+```
+
+</Bad>
+<Good title="Every threat backed by a test">
+
+```text
+TM-1 IDOR on notes | owner check | tests/security/test_threats.py::test_tm1 passes in CI
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Modelling everything at once** instead of the change in front of you.
+- **Leaving out the developers** who know where the shortcuts are.
+- **Testing only the denial**, not that legitimate access still works.
+- **Forgetting availability**: size limits and rate limits are threats too.
+- **Letting the register drift** from the code it describes.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- Saamne ki tabdeeli ke bajaye **sab kuch ek saath model karna**.
+- Shortcuts kahan hain jaanne wale **developers ko bahar rakhna**.
+- **Sirf inkar test karna**, ye nahi ke jaiz rasai ab bhi chalti.
+- **Availability bhoolna**: size limits aur rate limits bhi threats hain.
+- Register ko us code se **door hone dena** jise ye bayan karta.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Generate the threat register table">
+
+<Tr>
+<En>
+From a list of register entries (ID, STRIDE letter, entry point, threat, mitigation, verification status), print a Markdown table ready to paste into the design document, and list the IDs that still lack a passing test.
+</En>
+<Ur>
+Register entries ki list se (ID, STRIDE harf, entry point, threat, mitigation, tasdeeq ki halat) design document me chipkane ke liye tayyar Markdown table print karein, aur woh IDs list karein jin ka abhi paas hone wala test nahi.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Produce the threat model's summary table (Markdown) from the register, ready for the design doc
+register = [
+    ("TM-1", "I", "GET /notes/{id}", "user reads others' notes (IDOR)", "owner check", "test passes"),
+    ("TM-2", "S", "DELETE /notes/{id}", "unauthenticated delete", "require token", "test passes"),
+    ("TM-3", "T", "DELETE /notes/{id}", "user deletes others' notes", "owner check", "test passes"),
+    ("TM-4", "E", "GET /admin/export", "member exports all notes", "admin role check", "test passes"),
+    ("TM-6", "R", "DELETE /notes/{id}", "deletions can't be traced", "audit log", "test passes"),
+    ("TM-7", "D", "POST /notes", "huge notes fill memory", "size limit 10 KB", "no test yet"),
+]
+print("| ID | STRIDE | Entry point | Threat | Mitigation | Verification |")
+print("| --- | --- | --- | --- | --- | --- |")
+for row in register:
+    print("| " + " | ".join(row) + " |")
+open_items = [r[0] for r in register if r[5] != "test passes"]
+print(f"\nopen: {', '.join(open_items)}")
+
+# | ID | STRIDE | Entry point | Threat | Mitigation | Verification |
+# | --- | --- | --- | --- | --- | --- |
+# | TM-1 | I | GET /notes/{id} | user reads others' notes (IDOR) | owner check | test passes |
+# | TM-2 | S | DELETE /notes/{id} | unauthenticated delete | require token | test passes |
+# | TM-3 | T | DELETE /notes/{id} | user deletes others' notes | owner check | test passes |
+# | TM-4 | E | GET /admin/export | member exports all notes | admin role check | test passes |
+# | TM-6 | R | DELETE /notes/{id} | deletions can't be traced | audit log | test passes |
+# | TM-7 | D | POST /notes | huge notes fill memory | size limit 10 KB | no test yet |
+#
+# open: TM-7
+```
+
+TM-7, the size limit on note bodies, is a denial-of-service threat with a mitigation planned but no test. Generating the table from data keeps the design doc and the tests telling the same story.
+
+</En>
+<Ur>
+
+```text
+# Produce the threat model's summary table (Markdown) from the register, ready for the design doc
+register = [
+    ("TM-1", "I", "GET /notes/{id}", "user reads others' notes (IDOR)", "owner check", "test passes"),
+    ("TM-2", "S", "DELETE /notes/{id}", "unauthenticated delete", "require token", "test passes"),
+    ("TM-3", "T", "DELETE /notes/{id}", "user deletes others' notes", "owner check", "test passes"),
+    ("TM-4", "E", "GET /admin/export", "member exports all notes", "admin role check", "test passes"),
+    ("TM-6", "R", "DELETE /notes/{id}", "deletions can't be traced", "audit log", "test passes"),
+    ("TM-7", "D", "POST /notes", "huge notes fill memory", "size limit 10 KB", "no test yet"),
+]
+print("| ID | STRIDE | Entry point | Threat | Mitigation | Verification |")
+print("| --- | --- | --- | --- | --- | --- |")
+for row in register:
+    print("| " + " | ".join(row) + " |")
+open_items = [r[0] for r in register if r[5] != "test passes"]
+print(f"\nopen: {', '.join(open_items)}")
+
+# | ID | STRIDE | Entry point | Threat | Mitigation | Verification |
+# | --- | --- | --- | --- | --- | --- |
+# | TM-1 | I | GET /notes/{id} | user reads others' notes (IDOR) | owner check | test passes |
+# | TM-2 | S | DELETE /notes/{id} | unauthenticated delete | require token | test passes |
+# | TM-3 | T | DELETE /notes/{id} | user deletes others' notes | owner check | test passes |
+# | TM-4 | E | GET /admin/export | member exports all notes | admin role check | test passes |
+# | TM-6 | R | DELETE /notes/{id} | deletions can't be traced | audit log | test passes |
+# | TM-7 | D | POST /notes | huge notes fill memory | size limit 10 KB | no test yet |
+#
+# open: TM-7
+```
+
+TM-7, note body par size ki hadd, denial-of-service threat hai jis ki mitigation mansooba hai lekin test nahi. Data se table banana design doc aur tests ko ek hi kahani sunata rakhta.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Order the remaining backlog">
+
+<Tr>
+<En>
+Five mitigations remain, each with a risk score and estimated effort in days. Sort them by risk reduced per day of effort and print the order the team should work in.
+</En>
+<Ur>
+Paanch mitigations baqi hain, har ek risk score aur dinon me andazan mehnat ke saath. Inhe mehnat ke har din me ghataye gaye khatre se tarteeb dein aur woh tarteeb print karein jis me team ko kaam karna chahiye.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Order the mitigation backlog by risk reduced per day of effort
+backlog = [  # threat, risk (1-25), effort in days
+    ("TM-7 note size limit (D)",          8, 0.5),
+    ("TM-8 rate limit login (S)",        16, 2.0),
+    ("TM-9 encrypt notes at rest (I)",   10, 5.0),
+    ("TM-10 session timeout (S)",         6, 0.5),
+    ("TM-11 security headers (I/T)",      9, 1.0),
+]
+for name, risk, days in sorted(backlog, key=lambda b: -b[1] / b[2]):
+    print(f"{risk / days:5.1f} risk/day  {name:<32} risk {risk:>2}, {days} days")
+
+#  16.0 risk/day  TM-7 note size limit (D)         risk  8, 0.5 days
+#  12.0 risk/day  TM-10 session timeout (S)        risk  6, 0.5 days
+#   9.0 risk/day  TM-11 security headers (I/T)     risk  9, 1.0 days
+#   8.0 risk/day  TM-8 rate limit login (S)        risk 16, 2.0 days
+#   2.0 risk/day  TM-9 encrypt notes at rest (I)   risk 10, 5.0 days
+```
+
+Quick wins first: the half-day size limit and session timeout deliver the most per day. The login rate limit has the highest risk and should be scheduled right after; encrypting notes at rest is valuable but slow, so it goes on the roadmap rather than the next sprint.
+
+</En>
+<Ur>
+
+```text
+# Order the mitigation backlog by risk reduced per day of effort
+backlog = [  # threat, risk (1-25), effort in days
+    ("TM-7 note size limit (D)",          8, 0.5),
+    ("TM-8 rate limit login (S)",        16, 2.0),
+    ("TM-9 encrypt notes at rest (I)",   10, 5.0),
+    ("TM-10 session timeout (S)",         6, 0.5),
+    ("TM-11 security headers (I/T)",      9, 1.0),
+]
+for name, risk, days in sorted(backlog, key=lambda b: -b[1] / b[2]):
+    print(f"{risk / days:5.1f} risk/day  {name:<32} risk {risk:>2}, {days} days")
+
+#  16.0 risk/day  TM-7 note size limit (D)         risk  8, 0.5 days
+#  12.0 risk/day  TM-10 session timeout (S)        risk  6, 0.5 days
+#   9.0 risk/day  TM-11 security headers (I/T)     risk  9, 1.0 days
+#   8.0 risk/day  TM-8 rate limit login (S)        risk 16, 2.0 days
+#   2.0 risk/day  TM-9 encrypt notes at rest (I)   risk 10, 5.0 days
+```
+
+Pehle jaldi faide: aadhe din ki size limit aur session timeout har din me sab se zyada dete. Login rate limit ka khatra sab se zyada hai aur foran baad schedule hona chahiye; aaram me notes encrypt karna qeemti lekin sust hai, isliye agle sprint ke bajaye roadmap par jata.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Why build the entry-point inventory from the code?">
+<Option>It looks better</Option>
+<Option correct>It shows what actually exists, including routes nobody drew</Option>
+<Option>STRIDE requires code</Option>
+<Explanation>Diagrams drift; code is the truth.</Explanation>
+</Question>
+<Question q="A route takes an object ID. What's the first question?">
+<Option>Is it fast?</Option>
+<Option correct>Is ownership checked on the server?</Option>
+<Option>Is it documented?</Option>
+<Explanation>IDOR is the classic flaw there.</Explanation>
+</Question>
+<Question q="Why include a test that the admin can still export?">
+<Option>To increase coverage numbers</Option>
+<Option correct>To prove the fix didn't break legitimate access</Option>
+<Option>Admins are untrusted</Option>
+<Explanation>Security must not break the product.</Explanation>
+</Question>
+<Question q="What makes a threat statement good?">
+<Option>It's vague and broad</Option>
+<Option correct>It's specific enough to turn into a test</Option>
+<Option>It names the attacker</Option>
+<Explanation>Alice cannot read Bob's note is testable.</Explanation>
+</Question>
+<Question q="Where should the threat model live?">
+<Option>In a PDF emailed once</Option>
+<Option correct>In the repository with the code and its tests</Option>
+<Option>Only in the security team's wiki</Option>
+<Explanation>So it changes with the system.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Scope to the change, bring the builders, and model what actually exists.
+- Inventory entry points from the code: auth, object IDs, data changes, admin functions.
+- Ask STRIDE at each entry point, and use attack trees for the most important goals.
+- Write threats as testable statements with IDs; fix them and test both denial and legitimate access.
+- Keep the register and tests in the repo and CI, and order the backlog by risk per effort.
+
+</En>
+<Ur>
+
+- Tabdeeli tak scope rakhein, banane walon ko layein, aur jo waqai mojood hai use model karein.
+- Code se entry points ki inventory: auth, object IDs, data tabdeeliyan, admin functions.
+- Har entry point par STRIDE poochein, aur sab se ahem maqasid ke liye attack trees istemal karein.
+- Threats ko IDs ke saath test ho sakne wale bayan likhein; theek karein aur inkar aur jaiz rasai dono test karein.
+- Register aur tests repo aur CI me rakhein, aur backlog khatre fi mehnat se tarteeb dein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about threat modeling in practice">
+
+**Continuous threat modeling.** Lightweight checklists in pull request templates and design docs catch most changes; full sessions are reserved for significant designs.
+
+**OpenAPI as input.** API specifications list every operation, its security scheme and parameters, and can be checked automatically for missing authentication or object IDs without ownership rules.
+
+**Security unit tests.** Frameworks make it easy to test authorization rules; property-based tests can try many user and object combinations.
+
+**Linking tools.** Threat IDs in tickets, commits, tests and the register give traceability for auditors and future developers.
+
+**Measuring success.** Fewer security bugs found late, faster design reviews and threats verified by tests are better signals than the number of documents produced.
+
+</DeepDive>
+
+<DeepDive title="Real world: the forgotten Depends">
+
+A startup's notes feature passed code review: every route looked similar, and the reviewer skimmed. A missing authentication dependency on a delete endpoint went live. A curious user found it by changing a request method in their browser's developer tools and reported it through the bug bounty.
+
+The fix took one line. The follow-up took a week: the team added a CI job that listed every route and failed if a non-public route lacked authentication, plus one test per threat from a short threat model.
+
+What changed afterwards:
+
+1. New routes required either an authentication dependency or an explicit "public" marker.
+2. Routes with object IDs needed an ownership test before merge.
+3. The threat register moved into the repository and became part of design review.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Trust code over diagrams**, and keep both in sync.
+- **Default deny**: routes should need a reason to be public.
+- **Test authorization both ways**: denied for the wrong user, allowed for the right one.
+- **Automate the boring checks** so humans can think about design.
+- **Revisit the model** whenever entry points, stores or third parties change.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="How would you threat model an existing web application?">
+Scope the session, inventory entry points, data stores and third parties from the code and deployment, draw a DFD with trust boundaries, apply STRIDE at entry points and boundaries, use attack trees for key goals, record threats with decisions and owners, implement mitigations and verify each with tests.
+</QA>
+
+<QA q="How do you keep a threat model from going stale?">
+Store it with the code, generate inventories automatically, require updates in pull requests that add entry points or integrations, and back each mitigation with a test that runs in CI.
+</QA>
+
+<QA q="What would you check first on an API route that takes an object ID?">
+Whether the server verifies that the authenticated user is allowed to access that specific object, returning not found or forbidden otherwise.
+</QA>
+
+<QA q="How do you prioritise threats from a threat model?">
+By risk (likelihood and impact) and effort to mitigate, focusing on the cheapest attacker paths and quick wins first, and accepting or scheduling the rest with owners.
+</QA>
+
+<QA q="What's the value of writing threats as tests?">
+They make mitigations verifiable, prevent regressions, document intent in code, and give auditors and future developers traceable evidence.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Entry point">Input path into the system.</Term>
+  <Term name="Route inventory">List of all routes and properties.</Term>
+  <Term name="Introspection">Reading structure from code.</Term>
+  <Term name="Object-level authorization">Per-object ownership check.</Term>
+  <Term name="Threat statement">Testable threat description.</Term>
+  <Term name="Threat ID">Stable threat identifier.</Term>
+  <Term name="Threat register">Record of threats and status.</Term>
+  <Term name="Security regression test">Test protecting a mitigation.</Term>
+  <Term name="Audit log">Record of changes.</Term>
+  <Term name="Default deny">Access only when explicitly allowed.</Term>
+  <Term name="Design review">Checkpoint for threat modeling.</Term>
+  <Term name="Living threat model">Continuously updated model.</Term>
+  <Term name="Risk per effort">Prioritisation ratio.</Term>
+  <Term name="CI">Continuous integration.</Term>
+  <Term name="Traceability">Links from threat to code and test.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add a size limit to POST /notes and a test for TM-7.
+2. Make `route_model.py` fail with a non-zero exit code when a non-public route lacks authentication.
+3. Threat model one of your own APIs with this lesson's workflow.
+4. Generate the entry-point inventory from an OpenAPI file instead of the app.
+5. Draw the notes app as a DFD and run the DFD linter from the previous lessons on it.
+
+</DeepDive>
+
+Next: **What DevOps Really Means**: how teams build, ship and run software together, and where security fits in.
