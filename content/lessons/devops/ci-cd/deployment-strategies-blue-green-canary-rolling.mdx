@@ -1,0 +1,739 @@
+---
+title: "Deployment Strategies: Blue-Green, Canary, Rolling"
+summary: "Shipping a new version used to mean stopping the old one, starting the new one and hoping. Modern deployment strategies avoid downtime and limit the damage when a release is bad. Learn from zero the main strategies: recreate (simple, with downtime), rolling updates (replace instances a few at a time, the Kubernetes default), blue-green (run two full environments and switch traffic at once, with instant rollback), and canary (send a small share of real traffic to the new version, watch metrics, then increase or abort). See what each costs in extra servers, how fast each rolls back, how many users a bad release can reach, why every strategy except recreate means two versions run at once (so APIs and database changes must be backward compatible), and how health checks, metrics and feature flags make them safe. Then run two real local web servers behind a small load balancer, smoke test the idle green version, switch all traffic to it and roll back instantly. Next run a canary that catches a checkout bug at 10% of traffic and aborts, followed by a fixed version that goes 10%, 50%, 100%. Includes simulating a rolling update with maxSurge and maxUnavailable and comparing the strategies. Verified with Python 3.13 and curl."
+level: intermediate
+minutes: 25
+prerequisites: ["Artifacts and Caching"]
+tags: ["devops", "deployment", "blue-green", "canary", "rolling update"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+A **deployment strategy** is how you replace the running version of a service with a new one. The goals are **no downtime**, a **fast way back**, and **few users affected** if the new version is bad. The simplest strategy, **recreate**, stops every old instance and starts the new ones: easy, but users see an outage. A **rolling update** replaces instances a few at a time, keeping most of the service up; Kubernetes Deployments do this by default, controlled by `maxSurge` (extra instances allowed) and `maxUnavailable` (instances allowed to be down). It needs no extra environment, but rolling back means rolling again, and every user eventually reaches the new version. **Blue-green** runs two complete environments: **blue** serves users while **green** gets the new version and is tested privately; then the router or load balancer **switches all traffic at once**. Rollback is just switching back, but you pay for double capacity during the release. A **canary** sends a **small share** of real traffic, say 5% or 10%, to the new version, compares its error rate and latency with the old one, then increases step by step or **aborts automatically**. It limits the blast radius best but needs good metrics and traffic routing. Except for recreate, all strategies run **two versions at the same time**, so API changes and database migrations must be **backward compatible**. Strategies combine with **feature flags**, which control who sees a feature independently of which code is deployed.
+</En>
+<Ur>
+**Deployment strategy** woh tareeqa hai jis se aap service ki chalti version ko nayi se badalte. Maqasid hain **koi downtime nahi**, **wapsi ka tez raasta**, aur nayi version buri ho to **kam users mutasir**. Sab se saada strategy, **recreate**, har purana instance band kar ke naye shuru karti: aasaan, lekin users outage dekhte. **Rolling update** instances thore thore kar ke badalta, zyada tar service chalti rakhta; Kubernetes Deployments default me yahi karte, `maxSurge` (izafi instances ki ijazat) aur `maxUnavailable` (band ho sakne wale instances) se control. Ise izafi environment nahi chahiye, lekin rollback ka matlab dobara roll karna, aur aakhir me har user nayi version tak pohanchta. **Blue-green** do mukammal environments chalata: **blue** users ki khidmat karta jabke **green** ko nayi version milti aur alag se test hoti; phir router ya load balancer **saari traffic ek dam badal deta**. Rollback bas wapas switch karna, lekin release ke dauran dugni capacity ki qeemat dete. **Canary** asal traffic ka **chhota hissa**, maslan 5% ya 10%, nayi version ko bhejta, us ka error rate aur latency purani se milata, phir qadam ba qadam barhata ya **khud abort** karta. Ye nuqsan ka daira sab se achha mehdood karta lekin achhe metrics aur traffic routing chahiye. Recreate ke ilawa saari strategies **do versions ek saath** chalati, to API tabdeeliyan aur database migrations **backward compatible** honi chahiye. Strategies **feature flags** ke saath milti, jo deploy hue code se alag control karte ke feature kaun dekhe.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Strategy | How it works | Rollback | Extra capacity | Bad release reaches |
+| --- | --- | --- | --- | --- |
+| **Recreate** | stop all old, start all new | redeploy old (downtime) | none | everyone |
+| **Rolling** | replace a few instances at a time | roll back the same way | a little (surge) | everyone, gradually |
+| **Blue-green** | two environments, switch traffic | switch back instantly | double during release | everyone, at once |
+| **Canary** | small % of traffic first, then more | route 0% to new | a little | only the canary share |
+
+</En>
+<Ur>
+
+| Strategy | Kaise kaam karti | Rollback | Izafi capacity | Buri release kis tak |
+| --- | --- | --- | --- | --- |
+| **Recreate** | saare purane band, saare naye shuru | purana dobara deploy (downtime) | koi nahi | sab |
+| **Rolling** | thore instances ek waqt me badlo | usi tarah wapas roll | thori (surge) | sab, dheere dheere |
+| **Blue-green** | do environments, traffic switch | foran wapas switch | release me dugni | sab, ek dam |
+| **Canary** | pehle traffic ka chhota %, phir zyada | naye ko 0% route | thori | sirf canary hissa |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Users don't notice deployments, so teams can deploy often.
+- Bad releases are caught early and undone quickly.
+- Releases become routine instead of risky weekend events.
+
+</En>
+<Ur>
+
+- Users ko deployments mehsoos nahi hote, to teams aksar deploy kar sakti.
+- Buri releases jaldi pakri aur jaldi wapas hoti.
+- Releases khatarnak weekend waqiat ke bajaye mamool ban jati.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Good choice |
+| --- | --- |
+| dev or internal tool, downtime acceptable | recreate |
+| stateless service on Kubernetes | rolling (default) |
+| need instant rollback, can afford double capacity | blue-green |
+| high traffic, good metrics, risky change | canary |
+| database schema change | expand and contract, with any strategy |
+| new feature for some users only | feature flag |
+
+</En>
+<Ur>
+
+| Soorat e haal | Achha intikhab |
+| --- | --- |
+| dev ya andaruni tool, downtime qabil e qubool | recreate |
+| Kubernetes par stateless service | rolling (default) |
+| fori rollback chahiye, dugni capacity mumkin | blue-green |
+| zyada traffic, achhe metrics, khatarnak tabdeeli | canary |
+| database schema tabdeeli | expand and contract, kisi bhi strategy ke saath |
+| sirf kuch users ke liye naya feature | feature flag |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+blue-green: deploy green -> smoke test green directly -> router: blue 0%, green 100%
+            problem? router back to blue (seconds) -> later: blue becomes next idle slot
+canary:     route 10% -> compare errors/latency -> 50% -> compare -> 100%
+            any step worse than baseline? route 0% to canary, alert team
+rolling:    maxSurge 1, maxUnavailable 1 -> start new, wait ready, stop old, repeat
+```
+
+</En>
+<Ur>
+
+```text
+blue-green: deploy green -> smoke test green directly -> router: blue 0%, green 100%
+            problem? router back to blue (seconds) -> later: blue becomes next idle slot
+canary:     route 10% -> compare errors/latency -> 50% -> compare -> 100%
+            any step worse than baseline? route 0% to canary, alert team
+rolling:    maxSurge 1, maxUnavailable 1 -> start new, wait ready, stop old, repeat
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **changing the menu at a busy restaurant**.
+
+- **Recreate**: close the restaurant for an afternoon, change the kitchen, reopen. Simple, but customers are turned away.
+- **Rolling**: change one cook's station at a time while the others keep cooking. The restaurant stays open, but for a while some dishes come from the old menu and some from the new.
+- **Blue-green**: a second, fully equipped kitchen next door is prepared with the new menu and tasted by staff. At 7 pm the waiters start taking all orders to the new kitchen. If anything is wrong, they simply walk back to the old one.
+- **Canary**: one table in ten gets the new dishes first. If those customers send plates back, the new dishes are withdrawn before most guests ever see them.
+
+</En>
+<Ur>
+
+**Masroof restaurant ka menu badalna** socheyn.
+
+- **Recreate**: restaurant ek dopahar ke liye band, kitchen badlo, dobara kholo. Aasaan, lekin customers wapas bheje jate.
+- **Rolling**: ek waqt me ek cook ka station badlo jabke baqi pakate rahein. Restaurant khula rehta, lekin kuch der kuch dishes purane menu se aur kuch naye se aati.
+- **Blue-green**: saath wala doosra poora kitchen naye menu ke saath tayyar aur staff ne chakha. Shaam 7 baje waiters saare orders naye kitchen le jana shuru karte. Kuch ghalat ho to bas purane me wapas chale jate.
+- **Canary**: das me se ek mez ko pehle nayi dishes milti. Agar woh customers plates wapas bhejein, nayi dishes zyada tar mehmanon ke dekhne se pehle hata li jati.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Deployment strategy** | How the new version replaces the old | canary |
+| **Recreate** | Stop all, then start all | downtime |
+| **Rolling update** | Replace instances gradually | Kubernetes default |
+| **maxSurge** | Extra instances allowed during rollout | 1 or 25% |
+| **maxUnavailable** | Instances allowed to be down | 1 or 25% |
+| **Blue-green** | Switch traffic between two environments | green goes live |
+| **Canary** | Small traffic share to the new version | 10% |
+| **Traffic splitting** | Routing percentages between versions | 90/10 |
+| **Smoke test** | Quick check of the basics | checkout loads |
+| **Baseline** | Old version's metrics to compare against | error rate 0.1% |
+| **Blast radius** | How many users a failure affects | 10% of traffic |
+| **Backward compatible** | Works with both old and new versions | additive API change |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Deployment strategy** | Nayi version purani ko kaise badle | canary |
+| **Recreate** | Sab band, phir sab shuru | downtime |
+| **Rolling update** | Instances dheere dheere badlo | Kubernetes default |
+| **maxSurge** | Rollout me izafi instances ki ijazat | 1 ya 25% |
+| **maxUnavailable** | Band ho sakne wale instances | 1 ya 25% |
+| **Blue-green** | Do environments me traffic switch | green live |
+| **Canary** | Nayi version ko chhota traffic hissa | 10% |
+| **Traffic splitting** | Versions me routing percentages | 90/10 |
+| **Smoke test** | Bunyadi cheezon ka jaldi check | checkout load |
+| **Baseline** | Muqable ke liye purani version ke metrics | error rate 0.1% |
+| **Blast radius** | Nakami kitne users ko mutasir kare | traffic ka 10% |
+| **Backward compatible** | Purani aur nayi dono ke saath chale | izafi API tabdeeli |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Blue-green with an instant switch">
+
+<Tr>
+<En>
+`app.py` is a tiny web server that reports its version. `router.py` is a minimal load balancer: it reads `routes.txt` (port and weight per line) and spreads requests by weighted round robin. Blue (v1) and green (v2) run side by side. Green is smoke tested directly on its own port while blue serves users, then traffic switches, then switches back.
+</En>
+<Ur>
+`app.py` chhota web server hai jo apni version batata. `router.py` mukhtasar load balancer hai: ye `routes.txt` (har line me port aur weight) parhta aur weighted round robin se requests baant-ta. Blue (v1) aur green (v2) saath saath chalte. Jab blue users ki khidmat kar raha, green ka apne port par seedha smoke test hota, phir traffic switch hoti, phir wapas.
+</Ur>
+</Tr>
+
+```bash
+cat > app.py <<'PY'
+# A tiny web app; VERSION and BROKEN come from the environment
+import http.server, os, sys
+VERSION, BROKEN = os.environ["VERSION"], os.environ.get("BROKEN") == "1"
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        bad = BROKEN and self.path == "/checkout"
+        self.send_response(500 if bad else 200)
+        self.end_headers()
+        self.wfile.write(f"{VERSION} {'error' if bad else 'ok'}".encode())
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+cat > router.py <<'PY'
+# A minimal load balancer: sends requests to backends according to weights in routes.txt
+import sys, urllib.request, urllib.error, collections
+def load():
+    return [(line.split()[0], int(line.split()[1])) for line in open("routes.txt") if line.strip()]
+def send(n, path="/"):
+    routes = load()
+    pattern = [port for port, weight in routes for _ in range(weight)]  # weighted round robin
+    results = collections.Counter()
+    for i in range(n):
+        try:
+            body = urllib.request.urlopen(f"http://127.0.0.1:{pattern[i % len(pattern)]}{path}").read().decode()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode()
+        except OSError:
+            body = "connection-failed"
+        results[body] += 1
+    return ", ".join(f"{k}: {v}" for k, v in sorted(results.items()))
+print(send(int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "/"))
+PY
+VERSION=v1 python3 app.py 18081 & BLUE=$!
+VERSION=v2 python3 app.py 18082 & GREEN=$!
+until curl -s 127.0.0.1:18081 >/dev/null && curl -s 127.0.0.1:18082 >/dev/null; do sleep 0.2; done
+
+echo "18081 100" > routes.txt
+echo "blue (v1) live:          $(python3 router.py 20)"
+echo "green (v2) deployed idle, smoke test on its own port:"
+echo "  $(curl -s http://127.0.0.1:18082/checkout)"
+echo "18082 100" > routes.txt
+echo "switch to green:         $(python3 router.py 20)"
+echo "18081 100" > routes.txt
+echo "instant rollback:        $(python3 router.py 20)"
+kill $BLUE $GREEN
+```
+
+```text output
+blue (v1) live:          v1 ok: 20
+green (v2) deployed idle, smoke test on its own port:
+  v2 ok
+switch to green:         v2 ok: 20
+instant rollback:        v1 ok: 20
+```
+
+<Happened>
+<Tr>
+<En>
+
+- While blue served all 20 requests, green was already **running and tested** on its own port. Users never touched it.
+- Switching was a **one-line routing change**: the next 20 requests all went to v2, with no failed connections, because both versions were up the whole time.
+- **Rollback** was the same one-line change in the other direction, taking effect immediately. There was nothing to rebuild or redeploy.
+- In real systems the switch happens in a load balancer, DNS, a Kubernetes Service selector or a service mesh. DNS switches are slower because clients cache records.
+- The cost: two full environments during the release. And because the switch is all at once, a bug that the smoke test missed reaches **everyone** until you switch back.
+
+</En>
+<Ur>
+
+- Jab blue saari 20 requests sambhal raha tha, green apne port par pehle se **chal raha aur test ho chuka** tha. Users ne use chhua tak nahi.
+- Switch **ek line ki routing tabdeeli** tha: agli 20 requests sab v2 ko gayin, koi connection fail nahi, kyunke dono versions poora waqt chal rahi thin.
+- **Rollback** wohi ek line ki tabdeeli ulti taraf, fori asar ke saath. Kuch dobara build ya deploy nahi karna pada.
+- Asal systems me switch load balancer, DNS, Kubernetes Service selector ya service mesh me hota. DNS switches sust kyunke clients records cache karte.
+- Qeemat: release ke dauran do poore environments. Aur kyunke switch ek dam hota, smoke test se chhoota bug **sab** tak pohanchta jab tak wapas switch na karein.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="A canary that aborts itself">
+
+<Tr>
+<En>
+Now v1 serves users and a new version gets 10%, then 50%, then 100% of `/checkout` requests. After each step the script checks whether the new version returned any errors; if so, it routes everything back to v1 and stops. The first candidate, v2, has a checkout bug; the second, v2.1, has it fixed.
+</En>
+<Ur>
+Ab v1 users ki khidmat karta aur nayi version ko `/checkout` requests ka 10%, phir 50%, phir 100% milta. Har qadam ke baad script check karta ke kya nayi version ne koi error diya; agar haan, sab kuch v1 par wapas route kar ke ruk jata. Pehle umeedwar v2 me checkout bug hai; doosre, v2.1, me theek hai.
+</Ur>
+</Tr>
+
+```bash
+start() { VERSION=$1 BROKEN=$3 python3 app.py $2 & until curl -s 127.0.0.1:$2 >/dev/null; do sleep 0.2; done; }
+canary() {   # $1 = version label, $2 = port of the new version
+  for pct in 10 50 100; do
+    printf '18091 %d\n%s %d\n' $((100 - pct)) $2 $pct > routes.txt
+    result=$(python3 router.py 100 /checkout)
+    new_errors=$(echo "$result" | grep -o "$1 error: [0-9]*" | grep -o '[0-9]*$')
+    echo "  $pct% to $1 -> $result"
+    if [ -n "$new_errors" ]; then
+      echo "18091 100" > routes.txt
+      echo "  ABORT: $1 failed $new_errors of $pct requests, all traffic back to v1"
+      return 1
+    fi
+  done
+  echo "  canary passed: $1 serves 100%"
+}
+start v1 18091 0
+echo "canary of v2 (has a checkout bug)"
+start v2 18092 1
+canary v2 18092
+echo "after abort: $(python3 router.py 100 /checkout)"
+echo "canary of v2.1 (bug fixed)"
+start v2.1 18093 0
+canary v2.1 18093
+kill $(jobs -p)
+```
+
+```text output
+canary of v2 (has a checkout bug)
+  10% to v2 -> v1 ok: 90, v2 error: 10
+  ABORT: v2 failed 10 of 10 requests, all traffic back to v1
+after abort: v1 ok: 100
+canary of v2.1 (bug fixed)
+  10% to v2.1 -> v1 ok: 90, v2.1 ok: 10
+  50% to v2.1 -> v1 ok: 50, v2.1 ok: 50
+  100% to v2.1 -> v2.1 ok: 100
+  canary passed: v2.1 serves 100%
+```
+
+<Happened>
+<Tr>
+<En>
+
+- At 10%, v2 failed **every** checkout it received. The canary **aborted** automatically and routed all traffic back to v1. Only 10 of 100 requests were affected, instead of all of them with blue-green or a full rolling update.
+- v2.1 passed at 10% and 50% and was promoted to **100%**. The old version can now be removed.
+- Real canary analysis compares the new version's **error rate, latency and business metrics** against the baseline over minutes, not 100 requests, using tools like Argo Rollouts, Flagger, Spinnaker or cloud load balancers with weighted routing.
+- With small traffic, a canary needs time to see enough requests to be meaningful. A 1% canary on a quiet service may see too few checkouts to notice anything.
+- Requests from one user may hit different versions. If that matters, route by user (sticky routing) or use feature flags.
+
+</En>
+<Ur>
+
+- 10% par v2 ne milne wala **har** checkout fail kiya. Canary ne khud **abort** kiya aur saari traffic v1 par wapas route ki. 100 me se sirf 10 requests mutasir hui, blue-green ya poore rolling update ki tarah sab nahi.
+- v2.1 10% aur 50% par pass hui aur **100%** tak promote hui. Purani version ab hatayi ja sakti.
+- Asal canary analysis nayi version ka **error rate, latency aur karobari metrics** baseline se minton tak milata, 100 requests se nahi, Argo Rollouts, Flagger, Spinnaker ya weighted routing wale cloud load balancers jaise tools se.
+- Kam traffic par canary ko ma'ni khez hone ke liye kaafi requests dekhne me waqt chahiye. Pursukoon service par 1% canary shayad itne kam checkouts dekhe ke kuch na pakre.
+- Ek user ki requests mukhtalif versions par ja sakti. Agar ye aham ho, user ke hisaab se route karein (sticky routing) ya feature flags istemal karein.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Breaking change with zero-downtime deploys">
+
+```text
+v2 renames column "name" to "full_name" in the same release
+-> during the rollout v1 instances query a column that no longer exists
+```
+
+</Bad>
+<Good title="Expand and contract">
+
+```text
+release A: add full_name, write both, v1 and v2 both work
+release B: read full_name only;  release C: drop name
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Canary without a decision rule">
+
+```text
+"send 10% to v2 and keep an eye on the dashboard"
+```
+
+</Bad>
+<Good title="Automated canary analysis">
+
+```text
+promote if v2 error rate <= baseline + 0.5% and p95 latency <= baseline + 10%
+for 15 minutes at each step; otherwise route 0% to v2 and alert
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **No readiness checks**, so traffic reaches instances that haven't finished starting.
+- **Blue-green with a shared database** and a migration that breaks the old version, making "switch back" impossible.
+- **Keeping the old environment too briefly** to roll back, or forever, paying for idle servers.
+- **Long-lived connections** (WebSockets) that stay on old instances; plan connection draining.
+- **Choosing a strategy without the metrics** to tell whether the new version is healthy.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Readiness checks nahi**, to traffic un instances tak pohanchti jo abhi shuru nahi hue.
+- **Mushtarak database ke saath blue-green** aur aisi migration jo purani version tor de, "wapas switch" na-mumkin bana de.
+- Rollback ke liye **purana environment bohat kam der rakhna**, ya hamesha, khaali servers ki qeemat dena.
+- **Lambe connections** (WebSockets) jo purane instances par reh jate; connection draining plan karein.
+- Nayi version ki sehat batane wale **metrics ke baghair strategy chunna**.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Simulate a rolling update">
+
+<Tr>
+<En>
+Replace 6 instances of v1 with v2 using maxSurge 1 and maxUnavailable 1, where new instances take one step to become ready. Print each step and check that at least 5 instances are always ready and never more than 7 run.
+</En>
+<Ur>
+maxSurge 1 aur maxUnavailable 1 ke saath v1 ke 6 instances ko v2 se badlein, jahan naye instances ko tayyar hone me ek qadam lagta. Har qadam print karein aur check karein ke kam az kam 5 instances hamesha tayyar aur kabhi 7 se zyada nahi chalte.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Rolling update: replace 6 instances of v1 with v2 (maxSurge 1, maxUnavailable 1)
+# New instances take one step to become ready.
+desired, max_surge, max_unavailable = 6, 1, 1
+old, new, step = desired, 0, 0
+while old > 0 or new < desired:
+    step += 1
+    stop = min(old, old + new - (desired - max_unavailable))   # keep enough ready instances
+    old -= stop
+    start = min(desired + max_surge - (old + new), desired - new)
+    print(f"step {step}: stop {stop} v1, start {start} v2 | serving: v1={old} v2={new} "
+          f"(ready {old + new} of {desired}), running {old + new + start}")
+    new += start
+print(f"finished: v2={new}; ready never below {desired - max_unavailable}, never more than {desired + max_surge} running")
+
+# step 1: stop 1 v1, start 2 v2 | serving: v1=5 v2=0 (ready 5 of 6), running 7
+# step 2: stop 2 v1, start 2 v2 | serving: v1=3 v2=2 (ready 5 of 6), running 7
+# step 3: stop 2 v1, start 2 v2 | serving: v1=1 v2=4 (ready 5 of 6), running 7
+# step 4: stop 1 v1, start 0 v2 | serving: v1=0 v2=6 (ready 6 of 6), running 6
+# finished: v2=6; ready never below 5, never more than 7 running
+```
+
+Capacity never drops below 5 of 6, and for steps 2 and 3 users are served by both versions at once. Kubernetes uses the same two settings; its default is 25% for each.
+
+</En>
+<Ur>
+
+```text
+# Rolling update: replace 6 instances of v1 with v2 (maxSurge 1, maxUnavailable 1)
+# New instances take one step to become ready.
+desired, max_surge, max_unavailable = 6, 1, 1
+old, new, step = desired, 0, 0
+while old > 0 or new < desired:
+    step += 1
+    stop = min(old, old + new - (desired - max_unavailable))   # keep enough ready instances
+    old -= stop
+    start = min(desired + max_surge - (old + new), desired - new)
+    print(f"step {step}: stop {stop} v1, start {start} v2 | serving: v1={old} v2={new} "
+          f"(ready {old + new} of {desired}), running {old + new + start}")
+    new += start
+print(f"finished: v2={new}; ready never below {desired - max_unavailable}, never more than {desired + max_surge} running")
+
+# step 1: stop 1 v1, start 2 v2 | serving: v1=5 v2=0 (ready 5 of 6), running 7
+# step 2: stop 2 v1, start 2 v2 | serving: v1=3 v2=2 (ready 5 of 6), running 7
+# step 3: stop 2 v1, start 2 v2 | serving: v1=1 v2=4 (ready 5 of 6), running 7
+# step 4: stop 1 v1, start 0 v2 | serving: v1=0 v2=6 (ready 6 of 6), running 6
+# finished: v2=6; ready never below 5, never more than 7 running
+```
+
+Capacity kabhi 6 me se 5 se kam nahi hoti, aur qadam 2 aur 3 me users ko dono versions ek saath serve karti. Kubernetes yahi do settings istemal karta; default dono ke liye 25% hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Compare the strategies">
+
+<Tr>
+<En>
+For a service on 10 servers, print each strategy's extra servers at peak, rollback time and share of users exposed to a bad release, using the example figures in the script.
+</En>
+<Ur>
+10 servers wali service ke liye script ke misaali figures se har strategy ke peak par izafi servers, rollback ka waqt aur buri release ka samna karne wale users ka hissa print karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Compare deployment strategies for one service
+servers = 10
+strategies = {  # extra servers needed at peak, minutes to roll back, users exposed to a bad version
+    "recreate":   (0,       15, 1.00),
+    "rolling":    (1,       10, 1.00),
+    "blue-green": (servers, 1,  1.00),
+    "canary":     (1,       1,  0.10),
+}
+print(f"{'strategy':<11} {'extra servers':>13} {'rollback':>9} {'users hit by bad release':>25}")
+for name, (extra, rollback, exposed) in strategies.items():
+    downtime = " (downtime)" if name == "recreate" else ""
+    print(f"{name:<11} {extra:>13} {rollback:>6} min {exposed:>24.0%}{downtime}")
+
+# strategy    extra servers  rollback  users hit by bad release
+# recreate                0     15 min                     100% (downtime)
+# rolling                 1     10 min                     100%
+# blue-green             10      1 min                     100%
+# canary                  1      1 min                      10%
+```
+
+No strategy wins on every column. Blue-green buys instant rollback with double capacity; canary limits exposure but needs routing and metrics; rolling is cheap but slow to undo. Many teams combine them, for example a canary step inside a rolling update.
+
+</En>
+<Ur>
+
+```text
+# Compare deployment strategies for one service
+servers = 10
+strategies = {  # extra servers needed at peak, minutes to roll back, users exposed to a bad version
+    "recreate":   (0,       15, 1.00),
+    "rolling":    (1,       10, 1.00),
+    "blue-green": (servers, 1,  1.00),
+    "canary":     (1,       1,  0.10),
+}
+print(f"{'strategy':<11} {'extra servers':>13} {'rollback':>9} {'users hit by bad release':>25}")
+for name, (extra, rollback, exposed) in strategies.items():
+    downtime = " (downtime)" if name == "recreate" else ""
+    print(f"{name:<11} {extra:>13} {rollback:>6} min {exposed:>24.0%}{downtime}")
+
+# strategy    extra servers  rollback  users hit by bad release
+# recreate                0     15 min                     100% (downtime)
+# rolling                 1     10 min                     100%
+# blue-green             10      1 min                     100%
+# canary                  1      1 min                      10%
+```
+
+Koi strategy har column me nahi jeet-ti. Blue-green dugni capacity se fori rollback khareedti; canary samna mehdood karti lekin routing aur metrics chahiye; rolling sasti lekin wapas karne me sust. Bohat si teams inhe milati, maslan rolling update ke andar canary qadam.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Which strategy causes downtime?">
+<Option>Rolling</Option>
+<Option correct>Recreate</Option>
+<Option>Canary</Option>
+<Explanation>All old instances stop before new ones start.</Explanation>
+</Question>
+<Question q="How do you roll back a blue-green deployment?">
+<Option>Rebuild the old version</Option>
+<Option correct>Switch traffic back to the old environment</Option>
+<Option>Restore a backup</Option>
+<Explanation>The old environment is still running.</Explanation>
+</Question>
+<Question q="What makes a canary limit the blast radius?">
+<Option>It runs at night</Option>
+<Option correct>Only a small share of traffic reaches the new version first</Option>
+<Option>It skips tests</Option>
+<Explanation>Problems affect only the canary share.</Explanation>
+</Question>
+<Question q="What do maxSurge and maxUnavailable control?">
+<Option>Log levels</Option>
+<Option correct>Extra and missing instances allowed during a rolling update</Option>
+<Option>Canary percentages</Option>
+<Explanation>Speed versus capacity during rollout.</Explanation>
+</Question>
+<Question q="Why must database changes be backward compatible?">
+<Option>Databases require it</Option>
+<Option correct>Old and new versions run at the same time during the rollout</Option>
+<Option>To save storage</Option>
+<Explanation>Use expand and contract.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Recreate is simple but has downtime; rolling replaces instances gradually.
+- Blue-green switches all traffic at once and rolls back instantly, at double capacity.
+- Canary sends a small share first and aborts on bad metrics, limiting the blast radius.
+- Two versions run together, so keep APIs and schemas backward compatible.
+- Every strategy needs health checks and metrics to decide promote or roll back.
+
+</En>
+<Ur>
+
+- Recreate aasaan lekin downtime; rolling instances dheere dheere badalta.
+- Blue-green saari traffic ek dam badalta aur foran rollback, dugni capacity par.
+- Canary pehle chhota hissa bhejta aur bure metrics par abort, nuqsan ka daira mehdood.
+- Do versions saath chalti, to APIs aur schemas backward compatible rakhein.
+- Har strategy ko promote ya rollback ke faisle ke liye health checks aur metrics chahiye.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about deployment strategies">
+
+**Kubernetes.** Deployments support `RollingUpdate` (default, 25% surge and unavailable) and `Recreate`. Blue-green and canary need extra tooling such as Argo Rollouts, Flagger or a service mesh like Istio or Linkerd for weighted routing.
+
+**Shadow deployments.** Copy real traffic to the new version without returning its responses to users, to test behaviour under real load.
+
+**A/B testing.** Looks like a canary but answers a product question (which version converts better), so it routes by user segment and runs for days.
+
+**Progressive delivery.** The umbrella term for canaries, feature flags and automated analysis that expose changes gradually.
+
+**Readiness and draining.** Readiness probes keep traffic away until an instance is ready; graceful shutdown lets in-flight requests finish before an instance stops.
+
+</DeepDive>
+
+<DeepDive title="Real world: the green that couldn't go back">
+
+A team used blue-green for a billing service. A release included a migration that dropped an old column after copying its data. Green went live, and an hour later a rounding bug appeared.
+
+They switched back to blue, but blue still read the dropped column and failed completely. The "instant rollback" turned into a two-hour restore from backup.
+
+What they changed:
+
+1. Migrations follow expand and contract: destructive steps ship at least one release later.
+2. Every release is tested for rollback compatibility: the old version must run against the new schema.
+3. Billing moved to canary releases with automatic analysis of payment error rates.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Security patches** go out faster and safer with automated rolling or canary deploys.
+- **Idle environments** in blue-green still need patching and monitoring; attackers like forgotten servers.
+- **Traffic routing config** (load balancer weights, mesh rules) is sensitive; restrict and audit who can change it.
+- **Mixed versions** during rollout must agree on authentication and session formats.
+- **Canary metrics should include security signals** like spikes in authorisation failures.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="Compare blue-green and canary deployments.">
+Blue-green runs two full environments and switches all traffic at once, giving instant rollback but needing double capacity and exposing everyone to a missed bug. Canary sends a small share of traffic to the new version and increases it based on metrics, limiting exposure but needing traffic splitting and good monitoring.
+</QA>
+
+<QA q="How does a Kubernetes rolling update work?">
+The Deployment creates new pods and removes old ones gradually, keeping the number of extra pods within maxSurge and the number of unavailable pods within maxUnavailable, and only sending traffic to pods that pass readiness probes.
+</QA>
+
+<QA q="How do you handle database migrations with zero-downtime deployments?">
+Use expand and contract: first add new structures compatible with the old code, deploy code that uses both, migrate data, then remove old structures in a later release, so any running version works with the schema.
+</QA>
+
+<QA q="What metrics would you use to promote a canary?">
+Error rate, latency percentiles, saturation like CPU and memory, and key business metrics such as successful checkouts, compared against the baseline for a set time at each step.
+</QA>
+
+<QA q="When would you choose recreate?">
+When downtime is acceptable, such as development environments or batch systems, or when two versions cannot run at the same time, for example because of an incompatible data format.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Deployment strategy">Method of replacing versions.</Term>
+  <Term name="Recreate">Stop all, start all.</Term>
+  <Term name="Rolling update">Gradual instance replacement.</Term>
+  <Term name="maxSurge">Allowed extra instances.</Term>
+  <Term name="maxUnavailable">Allowed missing instances.</Term>
+  <Term name="Blue-green">Two environments, traffic switch.</Term>
+  <Term name="Canary">Small traffic share first.</Term>
+  <Term name="Traffic splitting">Weighted routing.</Term>
+  <Term name="Baseline">Comparison metrics.</Term>
+  <Term name="Blast radius">Scope of impact.</Term>
+  <Term name="Smoke test">Quick basic check.</Term>
+  <Term name="Shadow deployment">Mirrored traffic test.</Term>
+  <Term name="Progressive delivery">Gradual exposure practices.</Term>
+  <Term name="Expand and contract">Compatible schema change pattern.</Term>
+  <Term name="Connection draining">Finishing requests before shutdown.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Make the canary abort on latency as well as errors by adding a slow path to `app.py`.
+2. Add a fourth canary step at 25%.
+3. Write a Kubernetes Deployment with `maxSurge: 1` and `maxUnavailable: 0` and explain the difference.
+4. Plan an expand and contract migration for renaming a column.
+5. Try Argo Rollouts' canary example on a local Kubernetes cluster.
+
+</DeepDive>
+
+Next: **Release Management and Versioning**: semantic versions, changelogs, tags and how teams decide what goes into a release.
