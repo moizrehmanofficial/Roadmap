@@ -1,0 +1,757 @@
+---
+title: "Artifacts and Caching"
+summary: "Every CI run starts on a fresh machine, which is great for reliability and terrible for speed: without help, each run downloads every dependency again, and anything a job produces disappears when it ends. Two features fix this, and they are often confused. Artifacts are the outputs you need to keep or pass on: the built package, test reports, the exact file that will be deployed. Caches are speed-ups: reusable copies of things like downloaded dependencies that can be rebuilt if missing. Learn from zero the difference between them, how cache keys built from lockfile hashes decide when a cache is reused, what restore keys and partial hits are, why caches must never be trusted for correctness, how artifacts move between jobs and stages, retention and storage costs, artifact repositories like container registries and package registries, checksums and reproducible builds, and how caching is configured in GitHub Actions and GitLab CI. Then simulate three pipeline runs with a dependency cache keyed on requirements.txt: a miss, a hit and a partial restore after an upgrade. Next build a reproducible package, publish it with a checksum, verify it in the deploy job and catch a tampered file. Includes designing cache keys and applying retention rules. Verified with GNU coreutils, tar 1.35 and Python 3.13."
+level: beginner
+minutes: 25
+prerequisites: ["Jenkins"]
+tags: ["devops", "CI/CD", "artifacts", "caching", "build"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+CI jobs run on **fresh runners**, so nothing survives from one job or run to the next unless you keep it on purpose. Two mechanisms exist for this, and the difference matters. **Artifacts** are the **results** of a pipeline that you need: the built package or container image, test and coverage reports, a compiled binary. They are passed from the build job to later jobs (deploy uses exactly what was built and tested), downloaded by people, and kept for a set **retention** period. Long-term release artifacts belong in an **artifact repository** such as a container registry, a package registry or a tool like Nexus or Artifactory, identified by version and checksum. **Caches** are **speed-ups**: copies of things that are slow to recreate but could be recreated, like downloaded dependencies or compiler output. A cache is found by a **key**, usually built from the operating system, tool version and a **hash of the lockfile** (`requirements.txt`, `package-lock.json`), so when dependencies change, the key changes and a fresh cache is made. **Restore keys** allow a partial hit from an older cache, so only the changed packages are downloaded. The rule of thumb: a pipeline must **work correctly with an empty cache**, just slower, while a missing artifact must **fail** the pipeline. Never pass build outputs through caches, never deploy something that wasn't built in the pipeline, and protect artifacts with **checksums**, ideally from **reproducible builds** that give the same bytes every time.
+</En>
+<Ur>
+CI jobs **naye runners** par chalti, to ek job ya run se agli tak kuch nahi bachta jab tak aap jaan boojh kar na rakhein. Is ke liye do tareeqe hain, aur farq aham hai. **Artifacts** pipeline ke woh **nataij** hain jo aap ko chahiye: bana hua package ya container image, test aur coverage reports, compiled binary. Ye build job se agli jobs ko diye jate (deploy bilkul wohi istemal karta jo build aur test hua), log download karte, aur muqarrara **retention** muddat tak rakhe jate. Lambi muddat ke release artifacts **artifact repository** me rehne chahiye jaise container registry, package registry ya Nexus ya Artifactory jaisa tool, version aur checksum se pehchane hue. **Caches** **tezi** ke liye hain: aisi cheezon ki copies jo dobara banana sust lekin mumkin ho, jaise download hui dependencies ya compiler output. Cache **key** se milta, jo aam tor par operating system, tool version aur **lockfile ke hash** (`requirements.txt`, `package-lock.json`) se banti, to dependencies badalne par key badalti aur naya cache banta. **Restore keys** purane cache se jazvi match dete, taa ke sirf badle hue packages download hon. Aam usool: pipeline ko **khaali cache ke saath bhi sahi chalna** chahiye, bas sust, jabke ghayab artifact par pipeline **fail** honi chahiye. Build outputs kabhi caches se na guzarein, kabhi aisi cheez deploy na karein jo pipeline me build nahi hui, aur artifacts ko **checksums** se mehfooz rakhein, behtar ho ke **reproducible builds** se jo har dafa wohi bytes dein.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| | Artifact | Cache |
+| --- | --- | --- |
+| **Purpose** | keep or pass on results | speed up repeated work |
+| **Examples** | package, image, test report | pip, npm, Maven downloads |
+| **If missing** | pipeline must fail | rebuild, just slower |
+| **Found by** | job, run or version | key (e.g. lockfile hash) |
+| **Lifetime** | retention policy, releases kept | evicted when unused or old |
+| **Trust** | verified with checksums | never trusted for correctness |
+
+</En>
+<Ur>
+
+| | Artifact | Cache |
+| --- | --- | --- |
+| **Maqsad** | nataij rakhna ya aage dena | dohraye kaam me tezi |
+| **Misaalein** | package, image, test report | pip, npm, Maven downloads |
+| **Ghayab ho to** | pipeline fail honi chahiye | dobara banao, bas sust |
+| **Kaise milta** | job, run ya version | key (maslan lockfile hash) |
+| **Umar** | retention policy, releases rakhi | istemal na ho ya purana ho to nikal diya |
+| **Bharosa** | checksums se tasdeeq | sehat ke liye kabhi bharosa nahi |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Caches cut minutes from every run and reduce load on package registries.
+- Artifacts guarantee that what was tested is what gets deployed.
+- Reports and binaries stay available for debugging and audits.
+
+</En>
+<Ur>
+
+- Caches har run se minute kam karte aur package registries par bojh ghatate.
+- Artifacts zamanat dete ke jo test hua wohi deploy ho.
+- Reports aur binaries debugging aur audits ke liye dastyab rehti.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Thing | Store as |
+| --- | --- |
+| downloaded dependencies | cache |
+| build output used by the deploy job | artifact |
+| test reports, coverage | artifact (short retention) |
+| release package or container image | artifact repository / registry |
+| compiler or test incremental state | cache |
+| secrets or credentials | neither |
+
+</En>
+<Ur>
+
+| Cheez | Kis tarah rakhein |
+| --- | --- |
+| download hui dependencies | cache |
+| deploy job ka istemal hone wala build output | artifact |
+| test reports, coverage | artifact (chhota retention) |
+| release package ya container image | artifact repository / registry |
+| compiler ya test ki incremental halat | cache |
+| secrets ya credentials | dono me nahi |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+cache key  = "deps-" + runner OS + tool version + sha256(lockfile)
+restore    = exact key -> hit;  else restore key prefix -> partial;  else empty
+install    = only what's missing;  save under the exact key
+artifact   = build once -> checksum -> upload -> later jobs download + verify
+retention  = reports days, builds weeks, releases kept in a registry
+```
+
+</En>
+<Ur>
+
+```text
+cache key  = "deps-" + runner OS + tool version + sha256(lockfile)
+restore    = exact key -> hit;  else restore key prefix -> partial;  else empty
+install    = only what's missing;  save under the exact key
+artifact   = build once -> checksum -> upload -> later jobs download + verify
+retention  = reports days, builds weeks, releases kept in a registry
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a restaurant kitchen**.
+
+- **Cache** is the **prep fridge**: chopped onions, stock and sauces made earlier. If the fridge is empty, the cooks just chop and simmer again, it takes longer, but dinner still happens. When the menu changes, old prep is thrown out (**new key**).
+- **Artifact** is the **finished plate** going to the customer. You can't "rebuild" it at the table; the waiter must carry exactly the plate the chef approved (**deploy what was tested**).
+- The order slip on the plate says which table and which dish (**version and checksum**). If someone swapped the plate on the way, the waiter notices (**verification**).
+- Signature dishes are written into the recipe book forever (**releases in a registry**), while yesterday's specials are forgotten (**retention**).
+
+</En>
+<Ur>
+
+**Restaurant kitchen** socheyn.
+
+- **Cache** **prep fridge** hai: pehle se kati pyaz, stock aur sauces. Fridge khaali ho to cooks dobara kaat-te aur pakate, der lagti, lekin khana phir bhi banta. Menu badle to purani prep phenk di jati (**nayi key**).
+- **Artifact** customer ko jane wali **tayyar plate** hai. Use mez par "dobara bana" nahi sakte; waiter ko bilkul wohi plate le jani jo chef ne manzoor ki (**jo test hua wohi deploy**).
+- Plate par order parchi batati kaun si mez aur kaun si dish (**version aur checksum**). Raste me koi plate badal de to waiter pakar leta (**tasdeeq**).
+- Khaas dishes recipe book me hamesha ke liye likhi jati (**registry me releases**), jabke kal ke specials bhula diye jate (**retention**).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Artifact** | Kept output of a pipeline | shop-2.4.0.tar.gz |
+| **Cache** | Reusable copy to save time | pip downloads |
+| **Cache key** | Name that identifies a cache | deps-linux-ddab9c40 |
+| **Cache hit / miss** | Key found / not found | restored 3 packages |
+| **Restore key** | Fallback prefix for partial hits | deps-linux- |
+| **Lockfile** | Exact dependency versions | requirements.txt |
+| **Retention** | How long artifacts are kept | 14 days |
+| **Artifact repository** | Long-term store for releases | container registry |
+| **Checksum** | Hash proving a file is unchanged | sha256 |
+| **Reproducible build** | Same inputs give identical bytes | fixed timestamps |
+| **Cache poisoning** | Malicious content placed in a cache | untrusted PR writes cache |
+| **Eviction** | Removing old caches to save space | least recently used |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Artifact** | Pipeline ka rakha hua nateeja | shop-2.4.0.tar.gz |
+| **Cache** | Waqt bachane wali dobara istemal copy | pip downloads |
+| **Cache key** | Cache pehchanne wala naam | deps-linux-ddab9c40 |
+| **Cache hit / miss** | Key mili / nahi mili | 3 packages restore |
+| **Restore key** | Jazvi match ka fallback prefix | deps-linux- |
+| **Lockfile** | Dependencies ki bilkul durust versions | requirements.txt |
+| **Retention** | Artifacts kitni der rakhe jayen | 14 din |
+| **Artifact repository** | Releases ka lambi muddat ka store | container registry |
+| **Checksum** | File na badalne ka saboot hash | sha256 |
+| **Reproducible build** | Wohi inputs bilkul wohi bytes dein | muqarrara timestamps |
+| **Cache poisoning** | Cache me badneeyati wala mawad | untrusted PR cache likhe |
+| **Eviction** | Jagah ke liye purane caches hatana | sab se kam haaliya istemal |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="A dependency cache keyed on the lockfile">
+
+<Tr>
+<En>
+`ci-run.sh` imitates what CI cache actions do. It builds a key from a hash of `requirements.txt`, restores an exact match if one exists, otherwise falls back to the newest cache with the same prefix (a **restore key**), "downloads" only missing packages and saves the result under the new key. It runs three times: a first run, a repeat run, and a run after upgrading one dependency.
+</En>
+<Ur>
+`ci-run.sh` wohi karta jo CI cache actions karte. Ye `requirements.txt` ke hash se key banata, bilkul milti key ho to restore karta, warna usi prefix wale sab se naye cache par wapas aata (**restore key**), sirf ghayab packages "download" karta aur nateeja nayi key ke tahat save karta. Ye teen dafa chalta: pehla run, dohraya run, aur ek dependency upgrade ke baad run.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p project ci-cache && cd project
+printf 'requests==2.32.3\nflask==3.1.0\nsqlalchemy==2.0.36\n' > requirements.txt
+
+cat > ci-run.sh <<'SH'
+#!/bin/bash
+# One CI run: restore the dependency cache by key, install what's missing, save the cache
+CACHE_ROOT=../ci-cache
+KEY="deps-linux-$(sha256sum requirements.txt | cut -c1-12)"
+echo "run $1: cache key $KEY"
+rm -rf .deps
+if [ -d "$CACHE_ROOT/$KEY" ]; then
+  cp -r "$CACHE_ROOT/$KEY" .deps
+  echo "  cache HIT: restored $(ls .deps | wc -l) packages"
+else
+  RESTORE=$(ls "$CACHE_ROOT" 2>/dev/null | grep '^deps-linux-' | tail -1)
+  if [ -n "$RESTORE" ]; then
+    cp -r "$CACHE_ROOT/$RESTORE" .deps
+    echo "  cache MISS, partial restore from $RESTORE"
+  else
+    mkdir .deps
+    echo "  cache MISS: nothing to restore"
+  fi
+  downloaded=0
+  while read -r pkg; do
+    if [ ! -f ".deps/$pkg" ]; then touch ".deps/$pkg"; downloaded=$((downloaded + 1)); fi
+  done < requirements.txt
+  for f in .deps/*; do grep -qx "$(basename "$f")" requirements.txt || rm "$f"; done
+  echo "  downloaded $downloaded of $(wc -l < requirements.txt) packages"
+  cp -r .deps "$CACHE_ROOT/$KEY"
+  echo "  saved cache $KEY"
+fi
+SH
+chmod +x ci-run.sh
+
+./ci-run.sh 1
+./ci-run.sh 2
+sed -i 's/flask==3.1.0/flask==3.1.1/' requirements.txt
+./ci-run.sh 3
+```
+
+```text output
+run 1: cache key deps-linux-ddab9c40bbe4
+  cache MISS: nothing to restore
+  downloaded 3 of 3 packages
+  saved cache deps-linux-ddab9c40bbe4
+run 2: cache key deps-linux-ddab9c40bbe4
+  cache HIT: restored 3 packages
+run 3: cache key deps-linux-df7d1c9fe617
+  cache MISS, partial restore from deps-linux-ddab9c40bbe4
+  downloaded 1 of 3 packages
+  saved cache deps-linux-df7d1c9fe617
+```
+
+<Happened>
+<Tr>
+<En>
+
+- **Run 1** had no cache, so all 3 packages were downloaded and saved under a key containing the lockfile hash.
+- **Run 2** used the same lockfile, got the same key and a **cache hit**: nothing was downloaded. In real pipelines this often turns minutes of installs into seconds.
+- **Run 3** changed one version, so the hash and the key changed: an **exact miss**. The restore key brought back the previous cache, and only the **1 changed package** was downloaded. Then a new cache was saved for the new key.
+- Because the key comes from the lockfile, the cache can't serve outdated dependencies, and leftovers not in the lockfile were removed. A pipeline that also works with an **empty cache** (run 1) is the safety net.
+- In GitHub Actions the same idea is `actions/cache` with `key: deps-linux-` plus `hashFiles('requirements.txt')` inside an expression, and `restore-keys`; `setup-python` and `setup-node` can do it with `cache: pip` or `cache: npm`. In GitLab CI it's `cache:key:files`.
+
+</En>
+<Ur>
+
+- **Run 1** ke paas cache nahi tha, to teenon packages download ho kar lockfile hash wali key ke tahat save hue.
+- **Run 2** ne wohi lockfile istemal ki, wohi key aur **cache hit** mila: kuch download nahi hua. Asal pipelines me ye aksar installs ke minton ko seconds bana deta.
+- **Run 3** ne ek version badla, to hash aur key badal gaye: **exact miss**. Restore key ne pichhla cache wapas laya, aur sirf **1 badla hua package** download hua. Phir nayi key ke liye naya cache save hua.
+- Kyunke key lockfile se banti, cache purani dependencies nahi de sakta, aur lockfile me na hone wali bachi cheezen hata di gayin. Pipeline jo **khaali cache** (run 1) ke saath bhi chale hifazati jaal hai.
+- GitHub Actions me yahi khayal `actions/cache` hai `key: deps-linux-` plus expression ke andar `hashFiles('requirements.txt')` ke saath, aur `restore-keys`; `setup-python` aur `setup-node` ye `cache: pip` ya `cache: npm` se kar sakte. GitLab CI me ye `cache:key:files` hai.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Reproducible artifacts with checksums">
+
+<Tr>
+<En>
+The build job creates a release archive with fixed file order, timestamps and owners, records its SHA-256 checksum in `SHA256SUMS` and uploads both. A second build on "another runner" after touching the source files checks reproducibility. The deploy job downloads the artifact and verifies it, and finally a tampered copy is tested.
+</En>
+<Ur>
+Build job muqarrara file tarteeb, timestamps aur owners ke saath release archive banati, us ka SHA-256 checksum `SHA256SUMS` me likhti aur dono upload karti. Source files ko touch karne ke baad "doosre runner" par doosra build reproducibility check karta. Deploy job artifact download kar ke tasdeeq karti, aur aakhir me chhera hua copy test hota.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p app/src && cd app
+echo 'print("shop api v2.4.0")' > src/main.py
+echo 'VERSION = "2.4.0"' > src/version.py
+
+build() {
+  # Reproducible archive: fixed file order, timestamps and owners, no gzip timestamp
+  tar --sort=name --mtime='2026-01-01 00:00Z' --owner=0 --group=0 --numeric-owner -cf - src \
+    | gzip -n > "$1"
+  sha256sum "$1" | cut -c1-16
+}
+echo "build job"
+mkdir -p artifacts
+echo "  shop-2.4.0.tar.gz sha256 $(build artifacts/shop-2.4.0.tar.gz)"
+(cd artifacts && sha256sum shop-2.4.0.tar.gz > SHA256SUMS)
+echo "  uploaded artifact: $(ls artifacts | paste -sd' ')"
+
+echo "rebuild on another runner"
+sleep 1; touch src/*.py
+echo "  same sha256 $(build /tmp/rebuild-$$.tar.gz)"; rm /tmp/rebuild-$$.tar.gz
+
+echo "deploy job"
+mkdir -p ../deploy && cp artifacts/* ../deploy/ && cd ../deploy
+sha256sum -c SHA256SUMS | sed 's/^/  verify: /'
+echo "  deploying shop-2.4.0.tar.gz"
+
+echo "tampered artifact"
+printf 'x' >> shop-2.4.0.tar.gz
+if sha256sum -c --quiet SHA256SUMS >/dev/null 2>&1; then echo "  deploying"
+else echo "  verify: checksum mismatch, deploy refused"; fi
+```
+
+```text output
+build job
+  shop-2.4.0.tar.gz sha256 de9d85d68c802ca0
+  uploaded artifact: SHA256SUMS shop-2.4.0.tar.gz
+rebuild on another runner
+  same sha256 de9d85d68c802ca0
+deploy job
+  verify: shop-2.4.0.tar.gz: OK
+  deploying shop-2.4.0.tar.gz
+tampered artifact
+  verify: checksum mismatch, deploy refused
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The rebuild produced the **same checksum** even though the files' timestamps changed. Normal `tar` and `gzip` embed timestamps, so every build would have a different hash; sorting names, fixing `--mtime` and owners, and `gzip -n` remove those differences. That's a **reproducible build**: anyone can rebuild from the same source and confirm the result matches.
+- The deploy job didn't rebuild anything. It downloaded the artifact the build job uploaded and **verified the checksum** before deploying: build once, deploy that.
+- After one byte was appended, verification failed and the deploy was **refused**. A corrupted download, a wrong file or a tampered artifact all look the same: the hash doesn't match.
+- For stronger guarantees, teams **sign** artifacts (for example with Sigstore cosign) and record **provenance**, which proves which pipeline built it from which commit. That's covered in supply chain security.
+
+</En>
+<Ur>
+
+- Dobara build ne **wohi checksum** diya halanke files ke timestamps badal gaye. Aam `tar` aur `gzip` timestamps shamil karte, to har build ka hash mukhtalif hota; naam sort karna, `--mtime` aur owners muqarrar karna, aur `gzip -n` ye farq khatam karte. Ye **reproducible build** hai: koi bhi wohi source se dobara bana kar tasdeeq kar sakta ke nateeja milta.
+- Deploy job ne kuch dobara build nahi kiya. Us ne build job ka upload kiya artifact download kiya aur deploy se pehle **checksum tasdeeq** kiya: ek dafa build, wohi deploy.
+- Ek byte jorne ke baad tasdeeq nakam hui aur deploy **rad** hua. Kharab download, ghalat file ya chhera hua artifact sab ek jaise dikhte: hash nahi milta.
+- Mazboot zamanat ke liye teams artifacts ko **sign** karti (maslan Sigstore cosign se) aur **provenance** record karti, jo sabit karti ke kis pipeline ne kis commit se banaya. Ye supply chain security me aata.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Cache key that never changes">
+
+```text
+key: deps-cache
+-> lockfile updated, old packages restored, "works in CI, fails locally"
+```
+
+</Bad>
+<Good title="Key from OS, tool version and lockfile">
+
+```text
+key: deps-linux-py3.13-<sha256 of requirements.txt>
+restore-keys: deps-linux-py3.13-
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Build output passed through the cache">
+
+```text
+build job saves dist/ to the cache; deploy job restores it
+-> evicted cache = deploy of nothing, or of an older build
+```
+
+</Bad>
+<Good title="Build output as an artifact">
+
+```text
+build job uploads dist/ + SHA256SUMS as an artifact;
+deploy job downloads it, verifies, fails if it's missing
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Caching too much**, like the whole workspace, so saving and restoring is slower than installing.
+- **Keeping every artifact forever**, so storage bills grow quietly.
+- **Letting untrusted pull requests write caches** that main branch builds then restore.
+- **Putting secrets into artifacts or caches**, which are often downloadable by many people.
+- **Rebuilding for each environment** instead of promoting one artifact.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Zyada cache karna**, jaise poora workspace, taa ke save aur restore install se sust ho.
+- **Har artifact hamesha rakhna**, taa ke storage bills chupke se barhein.
+- **Na-qabil e bharosa pull requests ko caches likhne dena** jo phir main branch ke builds restore karein.
+- **Secrets artifacts ya caches me rakhna**, jo aksar bohat se log download kar sakte.
+- Ek artifact promote karne ke bajaye **har environment ke liye dobara build**.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Design cache keys">
+
+<Tr>
+<En>
+Build a pip cache key from the runner OS, Python version and lockfile, but not the application code. Check which of five changes reuse the cache and which create a new one.
+</En>
+<Ur>
+Runner OS, Python version aur lockfile se pip cache key banayen, lekin application code se nahi. Check karein ke paanch tabdeeliyon me se kaun si cache dobara istemal karti aur kaun si naya banati.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Design cache keys: which change should invalidate which cache?
+import hashlib
+def key(prefix, *parts):
+    return prefix + "-" + hashlib.sha256("|".join(parts).encode()).hexdigest()[:8]
+
+lock_v1, lock_v2 = "flask==3.1.0\nrequests==2.32.3\n", "flask==3.1.1\nrequests==2.32.3\n"
+cases = [
+    ("baseline",               "linux", "3.13", lock_v1, "app code v1"),
+    ("app code changed",       "linux", "3.13", lock_v1, "app code v2"),
+    ("dependency bumped",      "linux", "3.13", lock_v2, "app code v2"),
+    ("python upgraded",        "linux", "3.14", lock_v2, "app code v2"),
+    ("windows runner",         "windows", "3.14", lock_v2, "app code v2"),
+]
+seen = set()
+for name, os_, py, lock, code in cases:
+    k = key("pip", os_, py, lock)   # app code is deliberately NOT part of the key
+    print(f"{name:<18} {k}  {'reuse' if k in seen else 'new cache'}")
+    seen.add(k)
+
+# baseline           pip-41169f25  new cache
+# app code changed   pip-41169f25  reuse
+# dependency bumped  pip-98aea75c  new cache
+# python upgraded    pip-f07180d8  new cache
+# windows runner     pip-a050d8dd  new cache
+```
+
+Everyday code changes reuse the cache, which is where the speed comes from. A dependency bump, a new Python version or a different OS each need their own cache, because compiled packages differ between them. Include everything that changes the cached content, and nothing that doesn't.
+
+</En>
+<Ur>
+
+```text
+# Design cache keys: which change should invalidate which cache?
+import hashlib
+def key(prefix, *parts):
+    return prefix + "-" + hashlib.sha256("|".join(parts).encode()).hexdigest()[:8]
+
+lock_v1, lock_v2 = "flask==3.1.0\nrequests==2.32.3\n", "flask==3.1.1\nrequests==2.32.3\n"
+cases = [
+    ("baseline",               "linux", "3.13", lock_v1, "app code v1"),
+    ("app code changed",       "linux", "3.13", lock_v1, "app code v2"),
+    ("dependency bumped",      "linux", "3.13", lock_v2, "app code v2"),
+    ("python upgraded",        "linux", "3.14", lock_v2, "app code v2"),
+    ("windows runner",         "windows", "3.14", lock_v2, "app code v2"),
+]
+seen = set()
+for name, os_, py, lock, code in cases:
+    k = key("pip", os_, py, lock)   # app code is deliberately NOT part of the key
+    print(f"{name:<18} {k}  {'reuse' if k in seen else 'new cache'}")
+    seen.add(k)
+
+# baseline           pip-41169f25  new cache
+# app code changed   pip-41169f25  reuse
+# dependency bumped  pip-98aea75c  new cache
+# python upgraded    pip-f07180d8  new cache
+# windows runner     pip-a050d8dd  new cache
+```
+
+Rozana ki code tabdeeliyan cache dobara istemal karti, tezi yahin se aati. Dependency bump, nayi Python version ya mukhtalif OS har ek ko apna cache chahiye, kyunke compiled packages un me mukhtalif hote. Har woh cheez shamil karein jo cache shuda mawad badle, aur koi aisi nahi jo na badle.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Apply artifact retention rules">
+
+<Tr>
+<En>
+Keep test reports for 14 days, build artifacts for 30 days and releases forever. List what gets deleted and how much storage is freed.
+</En>
+<Ur>
+Test reports 14 din, build artifacts 30 din aur releases hamesha rakhein. List karein kya delete hota aur kitni storage khaali hoti.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Artifact storage: what do retention rules save?
+artifacts = [  # (name, size MB, age days, kind)
+    ("test-report-1880", 4, 40, "report"), ("test-report-1901", 4, 2, "report"),
+    ("shop-2.3.0.tar.gz", 85, 70, "release"), ("shop-2.4.0.tar.gz", 86, 3, "release"),
+    ("build-1875.tar.gz", 86, 45, "build"), ("build-1890.tar.gz", 86, 20, "build"),
+    ("build-1901.tar.gz", 86, 2, "build"),
+]
+RETENTION = {"report": 14, "build": 30, "release": None}   # None = keep releases
+keep, delete = [], []
+for a in artifacts:
+    limit = RETENTION[a[3]]
+    (delete if limit is not None and a[2] > limit else keep).append(a)
+for a in delete:
+    print(f"delete {a[0]:<19} {a[1]:>3} MB, {a[2]} days old")
+print(f"keep {len(keep)} artifacts ({sum(a[1] for a in keep)} MB), free {sum(a[1] for a in delete)} MB")
+
+# delete test-report-1880      4 MB, 40 days old
+# delete build-1875.tar.gz    86 MB, 45 days old
+# keep 5 artifacts (347 MB), free 90 MB
+```
+
+Old builds are the biggest win because each one is the full package. Releases stay, ideally in a registry rather than CI storage. In GitHub Actions set `retention-days` on uploads; in GitLab use `expire_in`.
+
+</En>
+<Ur>
+
+```text
+# Artifact storage: what do retention rules save?
+artifacts = [  # (name, size MB, age days, kind)
+    ("test-report-1880", 4, 40, "report"), ("test-report-1901", 4, 2, "report"),
+    ("shop-2.3.0.tar.gz", 85, 70, "release"), ("shop-2.4.0.tar.gz", 86, 3, "release"),
+    ("build-1875.tar.gz", 86, 45, "build"), ("build-1890.tar.gz", 86, 20, "build"),
+    ("build-1901.tar.gz", 86, 2, "build"),
+]
+RETENTION = {"report": 14, "build": 30, "release": None}   # None = keep releases
+keep, delete = [], []
+for a in artifacts:
+    limit = RETENTION[a[3]]
+    (delete if limit is not None and a[2] > limit else keep).append(a)
+for a in delete:
+    print(f"delete {a[0]:<19} {a[1]:>3} MB, {a[2]} days old")
+print(f"keep {len(keep)} artifacts ({sum(a[1] for a in keep)} MB), free {sum(a[1] for a in delete)} MB")
+
+# delete test-report-1880      4 MB, 40 days old
+# delete build-1875.tar.gz    86 MB, 45 days old
+# keep 5 artifacts (347 MB), free 90 MB
+```
+
+Purane builds sab se bara faida kyunke har ek poora package hai. Releases rehti, behtar ho ke CI storage ke bajaye registry me. GitHub Actions me uploads par `retention-days` set karein; GitLab me `expire_in` istemal karein.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What should happen if a cache is missing?">
+<Option>The pipeline fails</Option>
+<Option correct>The pipeline still works, just slower</Option>
+<Option>The previous artifact is used</Option>
+<Explanation>Caches are only speed-ups.</Explanation>
+</Question>
+<Question q="What should a dependency cache key include?">
+<Option>The current date</Option>
+<Option correct>A hash of the lockfile, plus OS and tool version</Option>
+<Option>The commit message</Option>
+<Explanation>So it changes exactly when dependencies change.</Explanation>
+</Question>
+<Question q="How should the deploy job get the built package?">
+<Option>Rebuild it</Option>
+<Option correct>Download the artifact from the build job and verify it</Option>
+<Option>Restore it from the cache</Option>
+<Explanation>Deploy exactly what was built and tested.</Explanation>
+</Question>
+<Question q="What does a reproducible build guarantee?">
+<Option>Faster builds</Option>
+<Option correct>The same source produces identical bytes</Option>
+<Option>No tests are needed</Option>
+<Explanation>So anyone can verify the artifact.</Explanation>
+</Question>
+<Question q="What is a restore key used for?">
+<Option>Encrypting caches</Option>
+<Option correct>A partial hit from an older cache when the exact key is missing</Option>
+<Option>Deleting artifacts</Option>
+<Explanation>Only changed dependencies are downloaded.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Artifacts are results to keep or pass on; caches are rebuildable speed-ups.
+- A missing cache slows the pipeline; a missing artifact must fail it.
+- Build cache keys from OS, tool version and lockfile hash; use restore keys for partial hits.
+- Build once, publish with a checksum, verify before deploying; aim for reproducible builds.
+- Set retention rules, keep releases in a registry, and keep secrets out of both.
+
+</En>
+<Ur>
+
+- Artifacts rakhne ya aage dene wale nataij; caches dobara banne wali tezi.
+- Ghayab cache pipeline sust karta; ghayab artifact use fail kare.
+- Cache keys OS, tool version aur lockfile hash se; jazvi match ke liye restore keys.
+- Ek dafa build, checksum ke saath publish, deploy se pehle tasdeeq; reproducible builds ka hadaf.
+- Retention qawaid lagayen, releases registry me, aur secrets dono se bahar.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about artifacts and caching">
+
+**Docker layer caching.** Image builds reuse unchanged layers; ordering a Dockerfile so dependency installs come before copying source code keeps the expensive layer cached. CI can export the build cache to a registry.
+
+**Remote build caches.** Tools like Bazel, Gradle and Nx store outputs of individual build steps keyed by their inputs and share them across machines and developers.
+
+**Cache scope.** GitHub Actions caches are scoped to branches: a branch can read caches from the default branch, but not from unrelated branches. GitLab can separate caches for protected and unprotected branches.
+
+**Artifact repositories.** Container registries, npm, PyPI, Maven repositories and universal tools like Nexus or Artifactory version, store and control access to releases.
+
+**SBOMs and provenance.** Alongside artifacts, pipelines publish a software bill of materials and signed build provenance, for example following the SLSA framework.
+
+</DeepDive>
+
+<DeepDive title="Real world: the deploy that shipped last week's build">
+
+A team's pipeline built the app in one job, saved the `dist` folder to the CI cache, and restored it in the deploy job, because it was "faster than artifacts".
+
+One day the cache for the new commit was evicted before the deploy job ran. The deploy job restored an older cache entry through a broad restore key and deployed last week's build, and the tests that had passed were for a different version.
+
+What they changed:
+
+1. Build output moved to artifacts; the deploy job fails if the artifact is missing.
+2. A checksum file is published with every build and verified before deploy.
+3. The deploy step logs the artifact's version and commit, and the release goes to the registry.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Cache poisoning**: if untrusted code can write a cache that trusted builds restore, it can inject malicious dependencies. Keep caches for pull requests from forks separate.
+- **Verify artifacts** with checksums or signatures before deploying them.
+- **Restrict who can download artifacts**; build logs and reports can contain internal details.
+- **Never store secrets** in caches, artifacts or images.
+- **Scan release artifacts** and keep provenance so you can answer "what's in production and where did it come from?"
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is the difference between a cache and an artifact?">
+A cache stores reusable data such as dependencies to speed up runs and can be rebuilt if missing. An artifact stores the pipeline's outputs, such as packages and reports, which are passed between jobs or kept, and the pipeline depends on them.
+</QA>
+
+<QA q="How do you choose a cache key?">
+Include everything that changes the cached content, typically operating system, tool or language version and a hash of the lockfile, and nothing else, so the cache is reused for code changes but replaced when dependencies change.
+</QA>
+
+<QA q="Why shouldn't you pass build outputs through a cache?">
+Caches can be evicted or restored from older entries, so the later job might get nothing or the wrong version. Artifacts are tied to the run and fail loudly when missing.
+</QA>
+
+<QA q="What is a reproducible build and why does it matter?">
+A build where the same source and inputs always produce identical output bytes. It lets anyone verify that an artifact came from the claimed source and makes tampering detectable.
+</QA>
+
+<QA q="How do you control artifact storage costs?">
+Set retention periods per artifact type, delete intermediate builds, store releases in a registry with lifecycle rules, and avoid uploading large unnecessary files.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Artifact">Kept pipeline output.</Term>
+  <Term name="Cache">Rebuildable speed-up store.</Term>
+  <Term name="Cache key">Identifier for a cache.</Term>
+  <Term name="Cache hit">Exact key found.</Term>
+  <Term name="Cache miss">Key not found.</Term>
+  <Term name="Restore key">Fallback prefix.</Term>
+  <Term name="Lockfile">Pinned dependency versions.</Term>
+  <Term name="Retention">Artifact lifetime.</Term>
+  <Term name="Artifact repository">Long-term release storage.</Term>
+  <Term name="Checksum">Content hash.</Term>
+  <Term name="Reproducible build">Identical output from identical input.</Term>
+  <Term name="Eviction">Removing old caches.</Term>
+  <Term name="Cache poisoning">Malicious cache content.</Term>
+  <Term name="Layer caching">Reusing image layers.</Term>
+  <Term name="Provenance">Record of how an artifact was built.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add the Python version to the cache key in `ci-run.sh`.
+2. Build the archive without the reproducibility flags and compare two hashes.
+3. Add `actions/cache` or `cache: pip` to a GitHub Actions workflow and compare run times.
+4. Set `retention-days` on an artifact upload.
+5. Push a release archive with its checksum to a package registry.
+
+</DeepDive>
+
+Next: **Deployment Strategies: Blue-Green, Canary, Rolling**: ways to put a new version live without downtime and with a quick way back.
