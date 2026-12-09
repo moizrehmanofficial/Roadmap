@@ -1,0 +1,796 @@
+---
+title: "Images, Layers and Registries"
+summary: "A container image is not one big file: it is a stack of read-only layers, a small configuration and a manifest that ties them together, all identified by content hashes. Understanding this explains why builds are fast or slow, why images are big or small, why pulling an image is quick when you already have its base, and why a tag like latest can silently change while a digest never does. Learn from zero what layers are and which Dockerfile instructions create them, how the build cache reuses layers and what invalidates it, how a running container adds a thin writable layer on top using copy-on-write, what manifests, image indexes (multi-platform images) and digests are, how image names are built from registry, repository and tag, what registries like Docker Hub, GitHub Container Registry and cloud registries do, and why pinning by digest matters for security. Then build an image, read its layers with docker history and watch the cache skip unchanged steps when only your code changes. Next run a private registry, push two versions that share layers, read the registry's API directly, move a tag and pull the old version by digest. Includes parsing image references and choosing a cache-friendly Dockerfile order. Verified with Docker Engine 29.10, registry:2 and Python 3.13."
+level: beginner
+minutes: 30
+prerequisites: ["Containers vs Virtual Machines"]
+tags: ["devops", "docker", "images", "layers", "registry"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+A **container image** is the package a container starts from. It is made of **layers**: each layer is a compressed archive of filesystem changes (files added, changed or deleted). In a Dockerfile, instructions that change files, `RUN`, `COPY` and `ADD`, create layers, while `CMD`, `ENV`, `EXPOSE` and similar only change the image's **configuration**. When a container runs, the layers are stacked by a union filesystem such as **overlayfs** into one view, and the container gets a thin **writable layer** on top; changes use **copy-on-write**, so the image itself never changes and many containers can share it. Everything is **content-addressed**: each layer and the configuration are named by the SHA-256 hash of their content, and a **manifest** lists them. A multi-platform image adds an **image index** pointing to one manifest per platform (for example linux/amd64 and linux/arm64). The hash of the manifest or index is the image **digest**, like `sha256:4f9c...`: it always refers to exactly the same bytes. A **tag** like `2.4.0` or `latest` is just a movable label pointing to a digest. Images live in **registries**: Docker Hub, GitHub Container Registry, Amazon ECR, Google Artifact Registry, Azure Container Registry, or self-hosted ones such as Harbor. A full image name is `registry/namespace/repository:tag`, and Docker fills in `docker.io`, `library` and `latest` when you leave them out. Because layers are shared by hash, pushes and pulls only transfer layers the other side doesn't have, and **ordering a Dockerfile well** keeps expensive layers cached when only your code changes.
+</En>
+<Ur>
+**Container image** woh package hai jis se container shuru hota. Ye **layers** se bani hoti: har layer filesystem tabdeeliyon (files jori, badli ya mitayi) ka compressed archive hai. Dockerfile me files badalne wali hidayaat, `RUN`, `COPY` aur `ADD`, layers banati, jabke `CMD`, `ENV`, `EXPOSE` waghera sirf image ki **configuration** badalti. Container chalne par layers **overlayfs** jaise union filesystem se ek nazariye me jama hoti, aur container ko upar ek patli **writable layer** milti; tabdeeliyan **copy-on-write** istemal karti, to image khud kabhi nahi badalti aur bohat se containers use share kar sakte. Har cheez **content-addressed** hai: har layer aur configuration ka naam un ke content ke SHA-256 hash se, aur **manifest** unhe list karta. Multi-platform image **image index** jorti jo har platform ke ek manifest ki taraf ishara karta (maslan linux/amd64 aur linux/arm64). Manifest ya index ka hash image ka **digest** hai, jaise `sha256:4f9c...`: ye hamesha bilkul wohi bytes batata. `2.4.0` ya `latest` jaisa **tag** sirf digest ki taraf ishara karta hilne wala label hai. Images **registries** me rehti: Docker Hub, GitHub Container Registry, Amazon ECR, Google Artifact Registry, Azure Container Registry, ya Harbor jaisi self-hosted. Poora image naam `registry/namespace/repository:tag` hai, aur chhorne par Docker `docker.io`, `library` aur `latest` bhar deta. Kyunke layers hash se share hoti, push aur pull sirf woh layers bhejte jo doosri taraf nahi, aur **Dockerfile ki achhi tarteeb** sirf code badalne par mehngi layers cached rakhti.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Piece | What it is | Identified by |
+| --- | --- | --- |
+| **Layer** | compressed archive of file changes | sha256 of its content |
+| **Config** | env, cmd, user, layer order, history | sha256 |
+| **Manifest** | config + list of layers for one platform | sha256 |
+| **Image index** | list of manifests, one per platform | sha256 (the image digest) |
+| **Tag** | human-friendly, movable label | name like 2.4.0 |
+| **Repository** | all tags of one image | team/hello |
+| **Registry** | server that stores repositories | ghcr.io, docker.io |
+
+</En>
+<Ur>
+
+| Hissa | Kya hai | Pehchan |
+| --- | --- | --- |
+| **Layer** | file tabdeeliyon ka compressed archive | content ka sha256 |
+| **Config** | env, cmd, user, layer tarteeb, history | sha256 |
+| **Manifest** | ek platform ke liye config + layers list | sha256 |
+| **Image index** | manifests ki list, har platform ka ek | sha256 (image digest) |
+| **Tag** | insaan dost, hilne wala label | 2.4.0 jaisa naam |
+| **Repository** | ek image ke saare tags | team/hello |
+| **Registry** | repositories rakhne wala server | ghcr.io, docker.io |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Shared layers save disk, bandwidth and build time.
+- Digests make deployments exact and tamper-evident.
+- Registries are how images move from CI to every server.
+
+</En>
+<Ur>
+
+- Mushtarak layers disk, bandwidth aur build ka waqt bachati.
+- Digests deployments ko bilkul durust aur chhed-chhaad zahir karne wala banate.
+- Registries ke zariye images CI se har server tak jati.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Use |
+| --- | --- |
+| developer trying an image | tag (`python:3.13-slim`) |
+| production deployment | digest, or a tag plus recorded digest |
+| team's private images | private registry (GHCR, ECR, Harbor) |
+| images for laptops and ARM servers | multi-platform image index |
+| avoiding Docker Hub limits in CI | registry mirror or pull-through cache |
+
+</En>
+<Ur>
+
+| Soorat e haal | Istemal |
+| --- | --- |
+| developer image aazmata | tag (`python:3.13-slim`) |
+| production deployment | digest, ya tag plus record shuda digest |
+| team ki private images | private registry (GHCR, ECR, Harbor) |
+| laptops aur ARM servers ke liye images | multi-platform image index |
+| CI me Docker Hub limits se bachna | registry mirror ya pull-through cache |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+FROM alpine:3.20                      -> base layers (shared with every alpine image)
+RUN adduser ... && create assets      -> new layer (cached until this line or above changes)
+COPY app.sh /app/app.sh               -> new layer (rebuilt when app.sh changes)
+CMD ["sh", "/app/app.sh"]             -> config only, no layer
+docker push registry/team/hello:2.0.0 -> uploads only layers the registry lacks
+docker run registry/team/hello@sha256:... -> exactly that image, forever
+```
+
+</En>
+<Ur>
+
+```text
+FROM alpine:3.20                      -> base layers (shared with every alpine image)
+RUN adduser ... && create assets      -> new layer (cached until this line or above changes)
+COPY app.sh /app/app.sh               -> new layer (rebuilt when app.sh changes)
+CMD ["sh", "/app/app.sh"]             -> config only, no layer
+docker push registry/team/hello:2.0.0 -> uploads only layers the registry lacks
+docker run registry/team/hello@sha256:... -> exactly that image, forever
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **transparent sheets on an overhead projector**.
+
+- The bottom sheet is the **base image**: the OS files. Each next sheet adds or covers a few things (**layers**). Stacked, you see one picture.
+- Nobody draws on the original sheets. When you want to change something, you put a fresh clear sheet on top and draw there (**writable container layer, copy-on-write**).
+- Two presentations that start with the same base sheets can **share** them; you only make the new top sheets.
+- Each sheet has a **fingerprint** of its exact content (digest). A label on the folder saying "latest version" (tag) can be moved to another folder, but the fingerprint of a sheet never changes.
+- The **library** that lends out folders of sheets is the registry; if you already own the base sheets, you only borrow the new ones.
+
+</En>
+<Ur>
+
+**Overhead projector par shaffaf sheets** socheyn.
+
+- Sab se neeche wali sheet **base image** hai: OS files. Har agli sheet kuch cheezen jorti ya dhanpti (**layers**). Jama karne par ek tasveer dikhti.
+- Asal sheets par koi nahi likhta. Kuch badalna ho to upar nayi saaf sheet rakh kar us par banate (**writable container layer, copy-on-write**).
+- Ek jaisi base sheets se shuru hone wali do presentations unhe **share** kar sakti; sirf nayi upar wali sheets banani parti.
+- Har sheet ka us ke bilkul content ka **fingerprint** (digest). Folder par "taaza version" ka label (tag) doosre folder par lagaya ja sakta, lekin sheet ka fingerprint kabhi nahi badalta.
+- Sheets ke folders udhaar dene wali **library** registry hai; agar base sheets aap ke paas hain, sirf nayi udhaar lete.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Image** | Template a container starts from | python:3.13-slim |
+| **Layer** | Read-only set of file changes | RUN pip install |
+| **Base image** | Image you build on | alpine:3.20 |
+| **Build cache** | Reused layers from earlier builds | CACHED |
+| **Writable layer** | Per-container layer for changes | deleted with the container |
+| **Copy-on-write** | Copy a file only when it's modified | overlayfs |
+| **Manifest** | Lists config and layers | OCI manifest |
+| **Image index** | Points to per-platform manifests | amd64 + arm64 |
+| **Digest** | Content hash of a manifest or index | sha256:4f9c... |
+| **Tag** | Movable name for a digest | latest |
+| **Registry** | Server storing images | ghcr.io |
+| **OCI** | Open standards for images and registries | Distribution spec |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Image** | Template jis se container shuru hota | python:3.13-slim |
+| **Layer** | File tabdeeliyon ka read-only set | RUN pip install |
+| **Base image** | Jis par aap build karte | alpine:3.20 |
+| **Build cache** | Pichhle builds ki dobara istemal layers | CACHED |
+| **Writable layer** | Tabdeeliyon ke liye har container ki layer | container ke saath delete |
+| **Copy-on-write** | File tab copy jab badle | overlayfs |
+| **Manifest** | Config aur layers list karta | OCI manifest |
+| **Image index** | Har platform ke manifests ki taraf | amd64 + arm64 |
+| **Digest** | Manifest ya index ka content hash | sha256:4f9c... |
+| **Tag** | Digest ka hilne wala naam | latest |
+| **Registry** | Images rakhne wala server | ghcr.io |
+| **OCI** | Images aur registries ke khule standards | Distribution spec |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Layers and the build cache">
+
+<Tr>
+<En>
+A small Dockerfile builds on `alpine:3.20`, adds a user and a 5 MB file in one `RUN` step, copies a script and sets the command. `steps.py` condenses BuildKit's output to one line per step, marked **built** or **CACHED**. The block first clears Docker's build cache so the first build really starts from scratch (this removes cached build steps on your machine). Then it reads the layers with `docker history`, changes only `app.sh` and rebuilds.
+</En>
+<Ur>
+Chhoti Dockerfile `alpine:3.20` par banti, ek `RUN` qadam me user aur 5 MB file jorti, script copy karti aur command set karti. `steps.py` BuildKit ka output har qadam ki ek line me samet-ta, **built** ya **CACHED** nishan ke saath. Block pehle Docker ka build cache saaf karta taa ke pehla build waqai shuru se ho (ye aap ki machine par cached build steps hata deta). Phir `docker history` se layers parhta, sirf `app.sh` badalta aur dobara build karta.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p hello && cd hello
+cat > Dockerfile <<'DF'
+FROM alpine:3.20
+RUN adduser -D -u 1000 app && head -c 5000000 /dev/zero > /opt/assets.bin
+COPY app.sh /app/app.sh
+CMD ["sh", "/app/app.sh"]
+DF
+echo 'echo "hello from version 1"' > app.sh
+
+cat > steps.py <<'PY'
+# Summarise BuildKit's plain progress output: one line per step, built or CACHED
+import re, sys
+steps, cached = {}, set()
+for line in sys.stdin:
+    m = re.match(r"#(\d+) (\[\d/\d\] .*?)(?: [\d.]+s)?$", line.rstrip())
+    if m:
+        steps.setdefault(m.group(1), m.group(2).split("@")[0])
+    if re.match(r"#\d+ CACHED", line):
+        cached.add(line.split()[0][1:])
+for i, name in sorted(steps.items(), key=lambda kv: kv[1]):
+    if "FROM" not in name:
+            print(f"  {name[:60]:<60} {'CACHED' if i in cached else 'built'}")
+PY
+build() { docker build --progress=plain -t hello:$1 "${@:2}" . 2>&1 | python3 steps.py; }
+
+docker builder prune -af >/dev/null   # start with an empty build cache (removes cached build steps)
+echo "== first build"; build 1
+docker run --rm hello:1
+echo "== layers of hello:1 (newest first)"
+docker history hello:1 --no-trunc --format '{{.Size}}|{{.CreatedBy}}' | head -3 \
+  | sed -E 's#/bin/sh -c ##; s/ # buildkit//' | awk -F'|' '{printf "  %-7s %s\n", $1, substr($2, 1, 60)}'
+echo "  alpine:3.20 itself: $(docker image inspect alpine:3.20 --format '{{len .RootFS.Layers}}') layer; hello:1 total: $(docker image inspect hello:1 --format '{{len .RootFS.Layers}}') layers"
+
+echo 'echo "hello from version 2"' > app.sh
+echo "== rebuild after changing app.sh"; build 2
+docker run --rm hello:2
+```
+
+```text output
+== first build
+  [2/3] RUN adduser -D -u 1000 app && head -c 5000000 /dev/zer built
+  [3/3] COPY app.sh /app/app.sh                                built
+hello from version 1
+== layers of hello:1 (newest first)
+  0B      CMD ["sh" "/app/app.sh"]
+  12.3kB  COPY app.sh /app/app.sh
+  5.05MB  RUN adduser -D -u 1000 app && head -c 5000000 /dev/zero > /o
+  alpine:3.20 itself: 1 layer; hello:1 total: 3 layers
+== rebuild after changing app.sh
+  [2/3] RUN adduser -D -u 1000 app && head -c 5000000 /dev/zer CACHED
+  [3/3] COPY app.sh /app/app.sh                                built
+hello from version 2
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The first build **built** both steps. `docker history` shows three entries: `CMD` with **0B** (configuration only, no files), the `COPY` layer (tiny) and the `RUN` layer of about **5 MB**.
+- The image has **3 layers**: alpine's 1 plus `RUN` and `COPY`. Every image built `FROM alpine:3.20` shares that same base layer on disk.
+- After changing `app.sh`, the `RUN` step was **CACHED**: its instruction and everything above it were unchanged. Only `COPY` and later steps were rebuilt, and the new image prints version 2.
+- The rule: a step is reused only if its instruction and inputs (for `COPY`, the files' content) **and every step above it** are unchanged. Put things that change rarely (dependencies) early and things that change often (your code) late.
+- Each `RUN` keeps what it creates, even if a later step deletes it. Delete temporary files **in the same `RUN`** that created them, or the image keeps the bytes.
+
+</En>
+<Ur>
+
+- Pehle build ne dono qadam **built** kiye. `docker history` teen entries dikhata: **0B** wala `CMD` (sirf configuration, files nahi), `COPY` layer (bohat chhoti) aur taqreeban **5 MB** ki `RUN` layer.
+- Image ki **3 layers**: alpine ki 1 plus `RUN` aur `COPY`. `FROM alpine:3.20` se bani har image disk par wohi base layer share karti.
+- `app.sh` badalne ke baad `RUN` qadam **CACHED** tha: us ki hidayat aur us se upar sab kuch nahi badla. Sirf `COPY` aur baad ke qadam dobara bane, aur nayi image version 2 print karti.
+- Usool: qadam tab dobara istemal hota jab us ki hidayat aur inputs (`COPY` ke liye files ka content) **aur us se upar har qadam** na badle. Kam badalne wali cheezen (dependencies) pehle aur zyada badalne wali (aap ka code) baad me rakhein.
+- Har `RUN` jo banata woh rakhta, chahe baad ka qadam use mita de. Aarzi files **usi `RUN` me** mitayen jis ne banayin, warna image bytes rakhti.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="A private registry, digests and moving tags">
+
+<Tr>
+<En>
+This runs the open-source **registry** (the CNCF Distribution project) on `localhost:5000`, pushes both versions of the image, and reads the registry's HTTP API with a short Python script: repositories, tags, each version's manifest and its layers. Finally it points `latest` at version 1, then at version 2, and pulls the old image by its digest.
+</En>
+<Ur>
+Ye open-source **registry** (CNCF Distribution project) `localhost:5000` par chalata, image ki dono versions push karta, aur chhote Python script se registry ki HTTP API parhta: repositories, tags, har version ka manifest aur us ki layers. Aakhir me `latest` ko version 1 par, phir version 2 par lagata, aur purani image us ke digest se pull karta.
+</Ur>
+</Tr>
+
+```bash
+docker rm -fv devreg >/dev/null 2>&1
+docker run -d --name devreg -p 5000:5000 registry:2 >/dev/null
+until curl -s localhost:5000/v2/ >/dev/null; do sleep 0.5; done
+
+push() {   # tag a local image for the registry, push it, count uploaded vs reused blobs
+  docker tag $1 localhost:5000/team/hello:$2
+  out=$(docker push localhost:5000/team/hello:$2 2>&1)
+  echo "push $2: $(echo "$out" | grep -c ': Pushed') uploaded, $(echo "$out" | grep -c 'exists') already in the registry"
+}
+push hello:1 1.0.0
+push hello:2 2.0.0
+
+cat > inspect_registry.py <<'PY'
+# Talk to the registry's HTTP API (the OCI Distribution spec) directly
+import json, urllib.request
+BASE = "http://localhost:5000/v2"
+ACCEPT = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
+def get(path):
+    req = urllib.request.Request(BASE + path, headers={"Accept": ACCEPT})
+    return json.load(urllib.request.urlopen(req))
+print("repositories:", get("/_catalog")["repositories"])
+print("tags:", sorted(get("/team/hello/tags/list")["tags"]))
+layers = {}
+for tag in ("1.0.0", "2.0.0"):
+    index = get(f"/team/hello/manifests/{tag}")
+    image = next(m for m in index["manifests"] if m["platform"]["os"] == "linux")
+    manifest = get(f"/team/hello/manifests/{image['digest']}")
+    layers[tag] = [l["digest"] for l in manifest["layers"]]
+    sizes = ", ".join(f"{l['size'] / 1e6:.2f} MB" for l in manifest["layers"])
+    print(f"{tag}: platform {image['platform']['os']}/{image['platform']['architecture']}, layers (compressed): {sizes}")
+shared = sum(a == b for a, b in zip(layers["1.0.0"], layers["2.0.0"]))
+print(f"layers shared by 1.0.0 and 2.0.0: {shared} of {len(layers['2.0.0'])}")
+PY
+python3 inspect_registry.py
+
+echo "== tags move, digests don't"
+push hello:1 latest
+OLD=$(curl -sI -H "Accept: application/vnd.oci.image.index.v1+json" localhost:5000/v2/team/hello/manifests/latest | grep -i docker-content-digest | tr -d '\r' | cut -d' ' -f2)
+push hello:2 latest
+NEW=$(curl -sI -H "Accept: application/vnd.oci.image.index.v1+json" localhost:5000/v2/team/hello/manifests/latest | grep -i docker-content-digest | tr -d '\r' | cut -d' ' -f2)
+[ "$OLD" != "$NEW" ] && echo "latest now points to a different digest"
+docker rmi -f localhost:5000/team/hello:latest >/dev/null
+docker run --rm localhost:5000/team/hello@$OLD 2>/dev/null | sed 's/^/pull by old digest still gives: /'
+docker rm -fv devreg >/dev/null
+```
+
+```text output
+push 1.0.0: 5 uploaded, 0 already in the registry
+push 2.0.0: 2 uploaded, 3 already in the registry
+repositories: ['team/hello']
+tags: ['1.0.0', '2.0.0']
+1.0.0: platform linux/amd64, layers (compressed): 3.63 MB, 0.01 MB, 0.00 MB
+2.0.0: platform linux/amd64, layers (compressed): 3.63 MB, 0.01 MB, 0.00 MB
+layers shared by 1.0.0 and 2.0.0: 2 of 3
+== tags move, digests don't
+push latest: 0 uploaded, 5 already in the registry
+push latest: 0 uploaded, 5 already in the registry
+latest now points to a different digest
+pull by old digest still gives: hello from version 1
+```
+
+<Happened>
+<Tr>
+<En>
+
+- Pushing **1.0.0** uploaded 5 blobs: 3 layers, the config and the attestation that BuildKit adds. Pushing **2.0.0** uploaded only 2 new blobs and reused 3 already in the registry, because both versions share the alpine and `RUN` layers.
+- The manifest for each tag is an **image index** with a `linux/amd64` manifest. The layers are stored **compressed**: the 5 MB file of zeros became about 0.01 MB.
+- The registry API is plain HTTP and JSON, defined by the **OCI Distribution** specification, so the same requests work against Docker Hub, GHCR or ECR (with authentication).
+- `latest` first pointed to version 1, then to a **different digest**. Anyone deploying `:latest` would silently get different software. Pulling by the **old digest** still returned version 1: digests never move.
+- Production deployments should record and use digests (Kubernetes manifests can reference `image@sha256:...`), and tools like Renovate can update pinned digests through pull requests.
+
+</En>
+<Ur>
+
+- **1.0.0** push karne ne 5 blobs upload kiye: 3 layers, config aur BuildKit ki jori attestation. **2.0.0** push ne sirf 2 naye blobs upload kiye aur registry me pehle se maujood 3 dobara istemal kiye, kyunke dono versions alpine aur `RUN` layers share karti.
+- Har tag ka manifest `linux/amd64` manifest wala **image index** hai. Layers **compressed** rakhi jati: zeros ki 5 MB file taqreeban 0.01 MB ban gayi.
+- Registry API saada HTTP aur JSON hai, **OCI Distribution** specification ki tareef ke mutabiq, to yahi requests Docker Hub, GHCR ya ECR par (authentication ke saath) chalti.
+- `latest` pehle version 1 ki taraf tha, phir **mukhtalif digest** ki taraf. `:latest` deploy karne wala chupke se mukhtalif software paata. **Purane digest** se pull ne ab bhi version 1 diya: digests kabhi nahi hilte.
+- Production deployments ko digests record aur istemal karne chahiye (Kubernetes manifests `image@sha256:...` ka hawala de sakte), aur Renovate jaise tools pinned digests pull requests se update kar sakte.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Cache-busting order">
+
+```text
+COPY . /app
+RUN pip install -r /app/requirements.txt     # reinstalls on every code change
+```
+
+</Bad>
+<Good title="Dependencies first, code last">
+
+```text
+COPY requirements.txt /app/
+RUN pip install -r /app/requirements.txt     # cached until requirements change
+COPY . /app
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Deleting in a later layer">
+
+```text
+RUN curl -o /tmp/sdk.tar.gz https://example.com/sdk.tar.gz && tar -xzf /tmp/sdk.tar.gz
+RUN rm /tmp/sdk.tar.gz          # image still contains the archive in the layer above
+```
+
+</Bad>
+<Good title="Clean up in the same layer">
+
+```text
+RUN curl -o /tmp/sdk.tar.gz https://example.com/sdk.tar.gz \
+ && tar -xzf /tmp/sdk.tar.gz && rm /tmp/sdk.tar.gz
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Deploying `:latest`**, so you can't tell or reproduce what's running.
+- **Secrets in layers**: a password copied in and deleted later is still in the image history.
+- **Overwriting release tags** like `2.4.0` in the registry; treat them as immutable.
+- **Huge base images** when a slim or distroless one would do.
+- **Pulling from Docker Hub anonymously in busy CI**, hitting rate limits; use a mirror or authenticated pulls.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **`:latest` deploy karna**, taa ke na bata sakein na dohra sakein kya chal raha.
+- **Layers me secrets**: andar copy kar ke baad me mitaya password image history me ab bhi hai.
+- Registry me `2.4.0` jaise **release tags overwrite karna**; inhe na badalne wala samjhein.
+- Jab slim ya distroless kaafi ho to **bari base images**.
+- **Masroof CI me Docker Hub se anonymous pull**, rate limits se takrana; mirror ya authenticated pulls istemal karein.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Parse image references">
+
+<Tr>
+<En>
+Split image references into registry, repository, tag and digest, filling in Docker's defaults: `docker.io` as registry, `library/` for official images and `latest` when neither tag nor digest is given.
+</En>
+<Ur>
+Image references ko registry, repository, tag aur digest me baantein, Docker ke defaults bhar kar: registry ke liye `docker.io`, official images ke liye `library/` aur jab na tag na digest ho to `latest`.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Parse image references the way Docker does: [registry/][namespace/]repo[:tag][@digest]
+def parse(ref):
+    name, _, digest = ref.partition("@")
+    tag = None
+    if ":" in name.rsplit("/", 1)[-1]:
+        name, tag = name.rsplit(":", 1)
+    parts = name.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        registry, path = parts[0], "/".join(parts[1:])
+    else:
+        registry, path = "docker.io", name
+    if registry == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not tag and not digest:
+        tag = "latest"
+    return registry, path, tag or "-", (digest[:19] + "...") if digest else "-"
+
+for ref in ["nginx", "python:3.13-slim", "bitnami/redis:7.4",
+            "ghcr.io/acme/shop-api:2.4.0", "localhost:5000/team/hello:2.0.0",
+            "alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"]:
+    registry, repo, tag, digest = parse(ref)
+    print(f"{ref[:34]:<34} -> {registry}, {repo}, tag {tag}, digest {digest}")
+
+# nginx                              -> docker.io, library/nginx, tag latest, digest -
+# python:3.13-slim                   -> docker.io, library/python, tag 3.13-slim, digest -
+# bitnami/redis:7.4                  -> docker.io, bitnami/redis, tag 7.4, digest -
+# ghcr.io/acme/shop-api:2.4.0        -> ghcr.io, acme/shop-api, tag 2.4.0, digest -
+# localhost:5000/team/hello:2.0.0    -> localhost:5000, team/hello, tag 2.0.0, digest -
+# alpine@sha256:d9e853e87e55526f6b29 -> docker.io, library/alpine, tag -, digest sha256:d9e853e87e55...
+```
+
+The first part counts as a registry only if it looks like a host: it contains a dot or a port, or is `localhost`. That's why `bitnami/redis` is a Docker Hub namespace, not a registry, and why plain `nginx` really means `docker.io/library/nginx:latest`.
+
+</En>
+<Ur>
+
+```text
+# Parse image references the way Docker does: [registry/][namespace/]repo[:tag][@digest]
+def parse(ref):
+    name, _, digest = ref.partition("@")
+    tag = None
+    if ":" in name.rsplit("/", 1)[-1]:
+        name, tag = name.rsplit(":", 1)
+    parts = name.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        registry, path = parts[0], "/".join(parts[1:])
+    else:
+        registry, path = "docker.io", name
+    if registry == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not tag and not digest:
+        tag = "latest"
+    return registry, path, tag or "-", (digest[:19] + "...") if digest else "-"
+
+for ref in ["nginx", "python:3.13-slim", "bitnami/redis:7.4",
+            "ghcr.io/acme/shop-api:2.4.0", "localhost:5000/team/hello:2.0.0",
+            "alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"]:
+    registry, repo, tag, digest = parse(ref)
+    print(f"{ref[:34]:<34} -> {registry}, {repo}, tag {tag}, digest {digest}")
+
+# nginx                              -> docker.io, library/nginx, tag latest, digest -
+# python:3.13-slim                   -> docker.io, library/python, tag 3.13-slim, digest -
+# bitnami/redis:7.4                  -> docker.io, bitnami/redis, tag 7.4, digest -
+# ghcr.io/acme/shop-api:2.4.0        -> ghcr.io, acme/shop-api, tag 2.4.0, digest -
+# localhost:5000/team/hello:2.0.0    -> localhost:5000, team/hello, tag 2.0.0, digest -
+# alpine@sha256:d9e853e87e55526f6b29 -> docker.io, library/alpine, tag -, digest sha256:d9e853e87e55...
+```
+
+Pehla hissa registry tab hi ginta jab host jaisa dikhe: us me dot ya port ho, ya `localhost` ho. Isi liye `bitnami/redis` Docker Hub namespace hai, registry nahi, aur saada `nginx` ka asal matlab `docker.io/library/nginx:latest` hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Choose a cache-friendly order">
+
+<Tr>
+<En>
+Model two Dockerfiles as steps with inputs and costs. When only source code changes, every step from the first changed one onwards rebuilds. Compare the rebuild time of copying everything first versus copying `requirements.txt` first.
+</En>
+<Ur>
+Do Dockerfiles ko inputs aur qeemat wale qadmon ki tarah model karein. Jab sirf source code badle, pehle badle qadam se aage har qadam dobara banta. Pehle sab copy karne banam pehle `requirements.txt` copy karne ka rebuild waqt milayen.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Which Dockerfile order reuses more cache when only the source code changes?
+steps_a = [("FROM python:3.13-slim", set(), 0), ("COPY . /app", {"src", "requirements"}, 1),
+           ("RUN pip install -r requirements.txt", set(), 90), ("CMD python app.py", set(), 0)]
+steps_b = [("FROM python:3.13-slim", set(), 0), ("COPY requirements.txt /app/", {"requirements"}, 1),
+           ("RUN pip install -r requirements.txt", set(), 90), ("COPY . /app", {"src", "requirements"}, 1),
+           ("CMD python app.py", set(), 0)]
+
+def rebuild(steps, changed):
+    invalid, seconds, rebuilt = False, 0, []
+    for name, inputs, cost in steps:
+        invalid = invalid or bool(inputs & changed)   # once a step changes, every later step rebuilds
+        if invalid:
+            seconds += cost; rebuilt.append(name.split()[0] + " " + name.split()[1])
+    return seconds, rebuilt
+
+for label, steps in (("A: copy everything, then install", steps_a), ("B: copy requirements, install, copy code", steps_b)):
+    secs, rebuilt = rebuild(steps, {"src"})
+    print(f"{label:<42} source change rebuilds {', '.join(rebuilt)} -> {secs} s")
+
+# A: copy everything, then install           source change rebuilds COPY ., RUN pip, CMD python -> 91 s
+# B: copy requirements, install, copy code   source change rebuilds COPY ., CMD python -> 1 s
+```
+
+Ordering alone turned a 91-second rebuild into a 1-second one for the most common change. The same idea applies to `package.json` with `npm ci`, `go.mod` with `go mod download` and other dependency files.
+
+</En>
+<Ur>
+
+```text
+# Which Dockerfile order reuses more cache when only the source code changes?
+steps_a = [("FROM python:3.13-slim", set(), 0), ("COPY . /app", {"src", "requirements"}, 1),
+           ("RUN pip install -r requirements.txt", set(), 90), ("CMD python app.py", set(), 0)]
+steps_b = [("FROM python:3.13-slim", set(), 0), ("COPY requirements.txt /app/", {"requirements"}, 1),
+           ("RUN pip install -r requirements.txt", set(), 90), ("COPY . /app", {"src", "requirements"}, 1),
+           ("CMD python app.py", set(), 0)]
+
+def rebuild(steps, changed):
+    invalid, seconds, rebuilt = False, 0, []
+    for name, inputs, cost in steps:
+        invalid = invalid or bool(inputs & changed)   # once a step changes, every later step rebuilds
+        if invalid:
+            seconds += cost; rebuilt.append(name.split()[0] + " " + name.split()[1])
+    return seconds, rebuilt
+
+for label, steps in (("A: copy everything, then install", steps_a), ("B: copy requirements, install, copy code", steps_b)):
+    secs, rebuilt = rebuild(steps, {"src"})
+    print(f"{label:<42} source change rebuilds {', '.join(rebuilt)} -> {secs} s")
+
+# A: copy everything, then install           source change rebuilds COPY ., RUN pip, CMD python -> 91 s
+# B: copy requirements, install, copy code   source change rebuilds COPY ., CMD python -> 1 s
+```
+
+Sirf tarteeb ne sab se aam tabdeeli ke liye 91 second ka rebuild 1 second ka bana diya. Yahi khayal `npm ci` ke saath `package.json`, `go mod download` ke saath `go.mod` aur doosri dependency files par lagta.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Which Dockerfile instruction does not add a filesystem layer?">
+<Option>RUN</Option>
+<Option>COPY</Option>
+<Option correct>CMD</Option>
+<Explanation>CMD only changes the image configuration.</Explanation>
+</Question>
+<Question q="When is a build step reused from cache?">
+<Option>Always</Option>
+<Option correct>When it and every step above it are unchanged</Option>
+<Option>Only on Fridays</Option>
+<Explanation>A change invalidates all later steps.</Explanation>
+</Question>
+<Question q="What is an image digest?">
+<Option>A human-friendly label</Option>
+<Option correct>The content hash of the manifest or index</Option>
+<Option>The image size</Option>
+<Explanation>It always points to the same bytes.</Explanation>
+</Question>
+<Question q="Why did pushing version 2 upload only two blobs?">
+<Option>The registry was full</Option>
+<Option correct>The other layers were already in the registry</Option>
+<Option>Compression removed them</Option>
+<Explanation>Layers are shared by hash.</Explanation>
+</Question>
+<Question q="What does a bare name like nginx expand to?">
+<Option>localhost/nginx</Option>
+<Option correct>docker.io/library/nginx:latest</Option>
+<Option>ghcr.io/nginx:stable</Option>
+<Explanation>Docker fills in defaults.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- An image is layers plus a config, tied together by a manifest; containers add a writable layer.
+- RUN, COPY and ADD create layers; a change rebuilds that step and everything after it.
+- Order Dockerfiles from rarely to frequently changing, and clean up in the same layer.
+- Tags move, digests don't: deploy by digest or record it.
+- Registries store and share layers by hash; push and pull only move what's missing.
+
+</En>
+<Ur>
+
+- Image layers plus config hai, manifest se jori; containers writable layer jorte.
+- RUN, COPY aur ADD layers banate; tabdeeli woh qadam aur us ke baad sab dobara banati.
+- Dockerfiles kam se zyada badalne ki tarteeb me, aur safai usi layer me.
+- Tags hilte, digests nahi: digest se deploy karein ya use record karein.
+- Registries layers hash se rakhti aur share karti; push aur pull sirf ghayab cheez bhejte.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about images and registries">
+
+**Whiteouts.** Deleting a file in an upper layer adds a special "whiteout" marker; the bytes stay in the lower layer, which is why later deletes don't shrink images.
+
+**Multi-platform builds.** `docker buildx build --platform linux/amd64,linux/arm64` builds one image index with a manifest per platform; clients pull the one that matches their CPU.
+
+**Attestations.** BuildKit can attach provenance and SBOM attestations as extra manifests in the index, as you saw in the registry output.
+
+**Registry features.** Vulnerability scanning, immutable tags, retention policies, replication across regions and pull-through caches for upstream registries.
+
+**Inspecting remotely.** `docker buildx imagetools inspect`, `crane` and `skopeo` read manifests and copy images between registries without pulling them.
+
+</DeepDive>
+
+<DeepDive title="Real world: the latest that wasn't">
+
+A team deployed `shop-api:latest` to twenty servers through an autoscaling group. A new build was pushed while scaling was in progress.
+
+Half the servers pulled the old image and half the new one, and the new one had an incompatible config format. Errors appeared only on some requests, which made the problem hard to find.
+
+What they changed:
+
+1. CI tags every image with the version and commit SHA and records the digest.
+2. Deployments reference the digest, so every server runs identical bytes.
+3. The registry was set to immutable tags for release versions.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Pin base images by digest** in Dockerfiles for production builds, and update them on purpose.
+- **Never bake secrets into layers**; use build secrets (`RUN --mount=type=secret`) and runtime secrets.
+- **Scan images** in the registry and in CI for known vulnerabilities.
+- **Sign images** (for example with Sigstore cosign) and verify signatures before deploying.
+- **Restrict registry access** and use private registries for internal images.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is an image layer?">
+A read-only, content-addressed archive of filesystem changes created by a Dockerfile instruction such as RUN or COPY. Layers are stacked with a union filesystem and shared between images.
+</QA>
+
+<QA q="How does the Docker build cache work?">
+Each step is reused if its instruction and inputs and all previous steps are unchanged. Once a step changes, it and every later step are rebuilt, so dependency installation should come before copying source code.
+</QA>
+
+<QA q="What is the difference between a tag and a digest?">
+A tag is a mutable name that can be moved to a different image. A digest is the hash of the image manifest or index and always identifies exactly the same content.
+</QA>
+
+<QA q="What happens to files a container writes?">
+They go into the container's writable layer using copy-on-write and disappear when the container is removed, unless written to a volume or bind mount.
+</QA>
+
+<QA q="How do you make images smaller?">
+Use a slim or distroless base, combine install and cleanup in one RUN, use multi-stage builds to leave build tools behind, use .dockerignore, and avoid copying unnecessary files.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Image">Template for containers.</Term>
+  <Term name="Layer">Read-only file changes.</Term>
+  <Term name="Base image">Starting image.</Term>
+  <Term name="Build cache">Reused build steps.</Term>
+  <Term name="Writable layer">Container's own changes.</Term>
+  <Term name="Copy-on-write">Copy only when modified.</Term>
+  <Term name="overlayfs">Union filesystem for layers.</Term>
+  <Term name="Manifest">Config plus layer list.</Term>
+  <Term name="Image index">Per-platform manifest list.</Term>
+  <Term name="Digest">Content hash of an image.</Term>
+  <Term name="Tag">Movable image name.</Term>
+  <Term name="Repository">Collection of tags.</Term>
+  <Term name="Registry">Image storage server.</Term>
+  <Term name="OCI">Open container standards.</Term>
+  <Term name="Whiteout">Marker for deleted files.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add a step that deletes `/opt/assets.bin` in a separate `RUN` and compare the image size.
+2. Run `docker image inspect hello:2 --format '...'` to list its RootFS layers.
+3. Push an image to GitHub Container Registry with a personal access token.
+4. Use `docker buildx imagetools inspect python:3.13-slim` to see its platforms.
+5. Change a Dockerfile you use so dependencies install before the code is copied.
+
+</DeepDive>
+
+Next: **Writing a Dockerfile**: the instructions in detail, and how to write one that is small, safe and fast to build.
