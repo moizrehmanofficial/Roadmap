@@ -1,0 +1,829 @@
+---
+title: "Multi-Stage Builds"
+summary: "Building software needs compilers, package managers, test tools and source code. Running it usually needs none of that. A multi-stage Dockerfile uses several FROM lines: early stages build and test with every tool you need, and the final stage copies in only the finished result, so the image you ship is small, starts fast and has far less for an attacker to use. Learn from zero how stages are named with AS, how COPY --from takes files out of an earlier stage, how --target builds a specific stage (handy for running tests in CI), how BuildKit skips stages the target doesn't need, how to choose a final base (scratch, distroless, alpine or slim) and what each costs you in debugging, and patterns for compiled languages, Node.js and Python. Then build the same Go web server in one stage and in two, and compare a 516 MB image containing the whole toolchain with an 8 MB image containing only the binary. Next add a test stage to a Python project, run it with --target in CI style, see the final image skip it, and watch a failing test stop the build. Includes working out which stages a target builds and what image size costs across a cluster. Verified with Docker Engine 29.10, golang:1.24-alpine and python:3.13-slim."
+level: intermediate
+minutes: 25
+prerequisites: ["Writing a Dockerfile"]
+tags: ["devops", "docker", "multi-stage", "image size", "security"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+A **multi-stage build** is a Dockerfile with more than one `FROM`. Each `FROM` starts a new **stage** with its own base image, and you can name it with `AS`, like `FROM golang:1.24-alpine AS build`. Stages are independent: files only move between them when you say so with **`COPY --from=build /out/app /app`**. The **last stage** becomes the image, unless you choose another with **`--target`**. This lets you separate **build time** from **run time**. The build stage can have compilers, dev dependencies, test frameworks, source code and caches; the final stage starts from a small base and copies in just the compiled binary, the built frontend files or the installed packages. Everything left behind in earlier stages never reaches the final image, so it is **smaller** (faster pulls and starts, less storage) and **safer** (no compiler, shell or package manager for an attacker to use, fewer packages to patch). For final bases you choose between **`scratch`** (completely empty, good for static Go or Rust binaries), **distroless** images (just the language runtime, no shell), **alpine** (tiny, uses musl libc) and **slim** Debian images (small but familiar). BuildKit builds only the stages the target needs and runs independent stages in parallel. A common CI pattern adds a **test stage**: `docker build --target test` runs the tests inside the same environment as the build, and a failing test fails the build, while the normal build skips that stage entirely.
+</En>
+<Ur>
+**Multi-stage build** ek se zyada `FROM` wali Dockerfile hai. Har `FROM` apni base image ke saath naya **stage** shuru karta, aur aap ise `AS` se naam de sakte, jaise `FROM golang:1.24-alpine AS build`. Stages azad hain: files un ke darmiyan sirf tab jati jab aap **`COPY --from=build /out/app /app`** se kahein. **Aakhri stage** image banti, jab tak aap **`--target`** se koi aur na chunein. Is se aap **build time** ko **run time** se alag karte. Build stage me compilers, dev dependencies, test frameworks, source code aur caches ho sakte; final stage chhoti base se shuru ho kar sirf compiled binary, bane hue frontend files ya install shuda packages copy karti. Pichhli stages me chhori har cheez final image tak nahi pohanchti, to woh **chhoti** (tez pulls aur start, kam storage) aur **mehfooz** (hamla karne wale ke liye na compiler, na shell, na package manager, patch karne ke liye kam packages) hoti. Final base ke liye intikhab: **`scratch`** (bilkul khaali, static Go ya Rust binaries ke liye achhi), **distroless** images (sirf language runtime, shell nahi), **alpine** (bohat chhoti, musl libc istemal karti) aur **slim** Debian images (chhoti lekin maanoos). BuildKit sirf woh stages banata jo target ko chahiye aur azad stages parallel chalata. Aam CI pattern **test stage** jorta: `docker build --target test` build wale environment me hi tests chalata, aur fail test build fail karta, jabke aam build woh stage bilkul chhor deta.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Piece | Syntax | Purpose |
+| --- | --- | --- |
+| **Named stage** | `FROM image AS build` | a separate build environment |
+| **Copy from stage** | `COPY --from=build /out/app /app` | take only the result |
+| **Stage from stage** | `FROM base AS test` | share common steps |
+| **Target** | `docker build --target test .` | build a chosen stage |
+| **Copy from image** | `COPY --from=nginx:1.29-alpine /etc/nginx /tmp/x` | take files from any image |
+| **Final base** | `FROM scratch` / distroless / alpine / slim | what ships |
+
+</En>
+<Ur>
+
+| Hissa | Syntax | Maqsad |
+| --- | --- | --- |
+| **Naam wala stage** | `FROM image AS build` | alag build environment |
+| **Stage se copy** | `COPY --from=build /out/app /app` | sirf nateeja lo |
+| **Stage se stage** | `FROM base AS test` | mushtarak qadam share |
+| **Target** | `docker build --target test .` | chuna hua stage build |
+| **Image se copy** | `COPY --from=nginx:1.29-alpine /etc/nginx /tmp/x` | kisi bhi image se files |
+| **Final base** | `FROM scratch` / distroless / alpine / slim | kya ship ho |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Smaller images pull and start faster, and cost less to store and transfer.
+- Fewer tools and packages mean a smaller attack surface and fewer CVEs to patch.
+- One Dockerfile covers building, testing and shipping consistently.
+
+</En>
+<Ur>
+
+- Chhoti images tez pull aur start hoti, aur rakhne aur bhejne me kam kharch.
+- Kam tools aur packages ka matlab chhoti hamle ki satah aur kam CVEs patch karne.
+- Ek Dockerfile build, test aur ship ko yaksaan tor par cover karti.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Language | Build stage | Final stage |
+| --- | --- | --- |
+| Go, Rust | compiler image | scratch or distroless/static |
+| Java | JDK + Maven/Gradle | JRE-only image |
+| Node.js frontend | node, `npm ci` + `npm run build` | nginx serving the static files |
+| Node.js API | node with dev deps | node with `npm ci --omit=dev` |
+| Python | slim + build tools, install into a venv | slim, copy the venv |
+
+</En>
+<Ur>
+
+| Zaban | Build stage | Final stage |
+| --- | --- | --- |
+| Go, Rust | compiler image | scratch ya distroless/static |
+| Java | JDK + Maven/Gradle | sirf JRE image |
+| Node.js frontend | node, `npm ci` + `npm run build` | static files dene wala nginx |
+| Node.js API | dev deps wala node | `npm ci --omit=dev` wala node |
+| Python | slim + build tools, venv me install | slim, venv copy |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+FROM golang:1.24-alpine AS build       compilers, source, caches
+  COPY go.mod ./ ; COPY *.go ./
+  RUN CGO_ENABLED=0 go build -o /out/app .
+FROM build AS test                      optional: docker build --target test
+  RUN go test ./...
+FROM scratch                            final: nothing but what you copy
+  COPY --from=build /out/app /app
+  USER 65532:65532
+  ENTRYPOINT ["/app"]
+```
+
+</En>
+<Ur>
+
+```text
+FROM golang:1.24-alpine AS build       compilers, source, caches
+  COPY go.mod ./ ; COPY *.go ./
+  RUN CGO_ENABLED=0 go build -o /out/app .
+FROM build AS test                      optional: docker build --target test
+  RUN go test ./...
+FROM scratch                            final: nothing but what you copy
+  COPY --from=build /out/app /app
+  USER 65532:65532
+  ENTRYPOINT ["/app"]
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **building furniture in a workshop and delivering it**.
+
+- The **workshop** (build stage) is full of saws, glue, sawdust, offcuts and instruction sheets. You need all of it to make a table.
+- You don't deliver the workshop to the customer. The **delivery van** (final stage) carries only the **finished table** (`COPY --from`).
+- A **quality check bench** (test stage) sits in the workshop. Every table is tested there, but the bench never goes on the van.
+- An empty van with just the table (**scratch**) is lightest. A van with a small toolkit for emergencies (**alpine or slim**) is heavier but lets the driver fix a loose screw on site.
+
+</En>
+<Ur>
+
+**Workshop me furniture banana aur deliver karna** socheyn.
+
+- **Workshop** (build stage) aariyon, gond, buraade, bache tukron aur hidayat namon se bhara. Mez banane ke liye sab chahiye.
+- Aap customer ko workshop deliver nahi karte. **Delivery van** (final stage) sirf **tayyar mez** le jati (`COPY --from`).
+- **Quality check bench** (test stage) workshop me hai. Har mez wahan test hoti, lekin bench kabhi van par nahi jati.
+- Sirf mez wali khaali van (**scratch**) sab se halki. Emergency ke liye chhote toolkit wali van (**alpine ya slim**) bhari lekin driver ko mauqe par dheela pech kasne deti.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Stage** | Part of a Dockerfile starting at FROM | build, test, final |
+| **Multi-stage build** | Dockerfile with several stages | build then ship |
+| **AS** | Names a stage | AS build |
+| **COPY --from** | Copies files from a stage or image | --from=build |
+| **--target** | Builds up to a named stage | --target test |
+| **scratch** | Empty base image | static binaries |
+| **Distroless** | Runtime-only images without a shell | static-debian12 |
+| **Static binary** | Executable with no shared library dependencies | CGO_ENABLED=0 |
+| **Build-time dependency** | Needed to build, not to run | compiler |
+| **Runtime dependency** | Needed to run | libc, JRE |
+| **Attack surface** | What an attacker could use | shell, curl |
+| **Toolchain** | Compiler and build tools | Go toolchain |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Stage** | FROM se shuru Dockerfile ka hissa | build, test, final |
+| **Multi-stage build** | Kai stages wali Dockerfile | build phir ship |
+| **AS** | Stage ko naam deta | AS build |
+| **COPY --from** | Stage ya image se files copy | --from=build |
+| **--target** | Naam wale stage tak build | --target test |
+| **scratch** | Khaali base image | static binaries |
+| **Distroless** | Shell ke baghair sirf runtime images | static-debian12 |
+| **Static binary** | Shared libraries par munhasir na executable | CGO_ENABLED=0 |
+| **Build-time dependency** | Banane ke liye chahiye, chalane ke liye nahi | compiler |
+| **Runtime dependency** | Chalane ke liye chahiye | libc, JRE |
+| **Attack surface** | Hamla karne wala kya istemal kar sakta | shell, curl |
+| **Toolchain** | Compiler aur build tools | Go toolchain |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="One stage versus two">
+
+<Tr>
+<En>
+A small Go web server is built two ways. `Dockerfile.single` builds and runs in the `golang` image. The multi-stage `Dockerfile` compiles a static binary in a `build` stage, then copies only that binary into an empty `scratch` image and runs it as a non-root user ID. The script compares sizes, runs both and checks what else each image contains.
+</En>
+<Ur>
+Chhota Go web server do tareeqon se banta. `Dockerfile.single` `golang` image me build aur run karti. Multi-stage `Dockerfile` `build` stage me static binary compile karti, phir sirf woh binary khaali `scratch` image me copy kar ke non-root user ID se chalati. Script sizes milata, dono chalata aur check karta ke har image me aur kya hai.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p hello-go && cd hello-go
+cat > main.go <<'GO'
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println("hello-go 1.0.0")
+		return
+	}
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "hello from Go") })
+	fmt.Println("listening on 8080")
+	http.ListenAndServe(":8080", nil)
+}
+GO
+printf 'module example.com/hello-go\n\ngo 1.24\n' > go.mod
+
+cat > Dockerfile.single <<'DF'
+FROM golang:1.24-alpine
+WORKDIR /src
+COPY . .
+RUN go build -o /usr/local/bin/hello-go .
+CMD ["hello-go"]
+DF
+
+cat > Dockerfile <<'DF'
+# stage 1: build with the full Go toolchain
+FROM golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod ./
+COPY *.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/hello-go .
+
+# stage 2: ship only the binary
+FROM scratch
+COPY --from=build /out/hello-go /hello-go
+USER 65532:65532
+ENTRYPOINT ["/hello-go"]
+DF
+
+docker build -q -t hello-go:single -f Dockerfile.single . >/dev/null
+docker build -q -t hello-go:multi . >/dev/null
+size() { docker image inspect $1 --format '{{.Size}}' | awk '{printf "%.1f MB", $1/1000000}'; }
+echo "single-stage image: $(size hello-go:single)"
+echo "multi-stage image:  $(size hello-go:multi)"
+echo "both run the same program:"
+echo "  single -> $(docker run --rm hello-go:single hello-go version)"
+echo "  multi  -> $(docker run --rm hello-go:multi version)"
+echo "what else is inside?"
+echo "  single has a shell and the compiler: $(docker run --rm hello-go:single sh -c 'go version | cut -d" " -f3')"
+docker run --rm --entrypoint sh hello-go:multi -c true >/dev/null 2>&1 \
+  || echo "  multi has no shell, no package manager, no compiler: just /hello-go"
+```
+
+```text output
+single-stage image: 515.7 MB
+multi-stage image:  7.9 MB
+both run the same program:
+  single -> hello-go 1.0.0
+  multi  -> hello-go 1.0.0
+what else is inside?
+  single has a shell and the compiler: go1.24.13
+  multi has no shell, no package manager, no compiler: just /hello-go
+```
+
+<Happened>
+<Tr>
+<En>
+
+- Both images run the **same program** with the same output.
+- The single-stage image is about **516 MB**: Alpine, the entire Go toolchain, the source code and the build cache all ship to production. The multi-stage image is about **8 MB**: one binary, nothing else.
+- The single-stage image has a **shell and a compiler** inside. If an attacker got code execution, they'd have tools to download and build more. The `scratch` image has **no shell** at all, so even `sh -c true` fails.
+- `CGO_ENABLED=0` produces a **static binary** that needs no C library, which is what makes `scratch` possible. `-trimpath` and `-ldflags="-s -w"` remove local paths and debug symbols to make it smaller.
+- `USER 65532:65532` sets a numeric non-root user, because `scratch` has no `/etc/passwd` to look names up in.
+- The trade-off: with no shell you can't `docker exec` into it to look around. Use `docker debug`, an ephemeral debug container (`kubectl debug`) or a separate debug image when you need to investigate.
+
+</En>
+<Ur>
+
+- Dono images **wohi program** wohi output ke saath chalati.
+- Single-stage image taqreeban **516 MB** ki: Alpine, poora Go toolchain, source code aur build cache sab production me jate. Multi-stage image taqreeban **8 MB** ki: ek binary, aur kuch nahi.
+- Single-stage image ke andar **shell aur compiler** hai. Agar hamla karne wale ko code chalane ka mauqa mile, us ke paas mazeed download aur build karne ke tools. `scratch` image me **shell bilkul nahi**, to `sh -c true` bhi fail hota.
+- `CGO_ENABLED=0` **static binary** banata jise C library nahi chahiye, isi se `scratch` mumkin hota. `-trimpath` aur `-ldflags="-s -w"` local paths aur debug symbols hata kar chhota karte.
+- `USER 65532:65532` numeric non-root user set karta, kyunke `scratch` me naam dhoondne ke liye `/etc/passwd` nahi.
+- Sauda: shell ke baghair aap `docker exec` se andar ja kar dekh nahi sakte. Tehqeeq ke liye `docker debug`, ephemeral debug container (`kubectl debug`) ya alag debug image istemal karein.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="A test stage for CI">
+
+<Tr>
+<En>
+A Python project has a shared `base` stage, a `test` stage that copies the tests in and runs them, and a `final` stage that adds a non-root user and the start command. CI first builds `--target test`. The normal build then produces the final image, and finally a broken change is pushed through the test stage.
+</En>
+<Ur>
+Python project me mushtarak `base` stage, tests andar copy kar ke chalane wala `test` stage, aur non-root user aur start command jorne wala `final` stage hai. CI pehle `--target test` build karta. Phir aam build final image banata, aur aakhir me ek tooti tabdeeli test stage se guzarti.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p pricing && cd pricing
+mkdir -p src tests
+cat > src/pricing.py <<'PY'
+def with_vat(amount, rate=0.2):
+    return round(amount * (1 + rate), 2)
+PY
+cat > tests/test_pricing.py <<'PY'
+import sys, unittest
+sys.path.insert(0, "src")
+from pricing import with_vat
+class T(unittest.TestCase):
+    def test_vat(self): self.assertEqual(with_vat(10), 12.0)
+    def test_zero(self): self.assertEqual(with_vat(0), 0)
+PY
+cat > src/main.py <<'PY'
+from pricing import with_vat
+print(f"price with VAT: {with_vat(49.99)}")
+PY
+
+cat > Dockerfile <<'DF'
+FROM python:3.13-slim AS base
+ENV PYTHONDONTWRITEBYTECODE=1
+WORKDIR /app
+COPY src/ ./src/
+
+FROM base AS test
+COPY tests/ ./tests/
+RUN python -m unittest discover -s tests -q
+
+FROM base AS final
+RUN useradd --uid 10001 appuser
+USER appuser
+CMD ["python", "src/main.py"]
+DF
+
+echo "== CI: run the test stage"
+docker build -q --target test -t pricing:test . >/dev/null && echo "  tests passed, test stage built"
+echo "== build the final image (the test stage is skipped)"
+docker build --progress=plain -t pricing:1.0 . 2>&1 | grep -oE '\[(base|test|final) [0-9]/[0-9]\] [A-Z]+[^#]*' | sed -E 's/@sha256:[0-9a-f]+//; s/ *$//' | sort -u | sed 's/^/  /'
+echo "  run: $(docker run --rm pricing:1.0)"
+echo "  tests inside final image? $(docker run --rm pricing:1.0 sh -c 'test -d /app/tests && echo yes || echo no')"
+
+echo "== a broken change"
+sed -i 's/rate=0.2/rate=0.02/' src/pricing.py
+if docker build --progress=plain --target test . > build.log 2>&1; then
+  echo "  build passed"
+else
+  echo "  test stage failed, no image produced:"
+  grep -oE 'FAIL: [a-z_]+|AssertionError: .*|exit code: [0-9]+' build.log | sort -u | sed 's/^/    /'
+fi
+```
+
+```text output
+== CI: run the test stage
+  tests passed, test stage built
+== build the final image (the test stage is skipped)
+  [base 1/3] FROM docker.io/library/python:3.13-slim
+  [base 2/3] WORKDIR /app
+  [base 3/3] COPY src/ ./src/
+  [final 1/1] RUN useradd --uid 10001 appuser
+  run: price with VAT: 59.99
+  tests inside final image? no
+== a broken change
+  test stage failed, no image produced:
+    AssertionError: 10.2 != 12.0
+    FAIL: test_vat
+    exit code: 1
+```
+
+<Happened>
+<Tr>
+<En>
+
+- `--target test` built `base` and `test`, and the tests ran **inside the image**, with the same Python and files the app will use. A pass means the build continues in CI.
+- The normal build listed only `base` and `final` steps: BuildKit **skipped the test stage** because the final stage doesn't depend on it. The final image has **no tests folder**.
+- After the VAT rate was broken, the test stage **failed the build** with the assertion message and exit code 1, so no image was produced and nothing could be pushed or deployed.
+- Sharing a `base` stage keeps the tested code and the shipped code identical: both start from the same `COPY src/` layer.
+- Some teams instead run tests outside Docker. Running them in a stage guarantees the environment matches production, at the cost of slightly more complex Dockerfiles.
+
+</En>
+<Ur>
+
+- `--target test` ne `base` aur `test` build kiye, aur tests **image ke andar** chale, usi Python aur files ke saath jo app istemal karegi. Pass ka matlab CI me build aage barhta.
+- Aam build ne sirf `base` aur `final` qadam dikhaye: BuildKit ne **test stage chhor diya** kyunke final stage us par munhasir nahi. Final image me **tests folder nahi**.
+- VAT rate todne ke baad test stage ne assertion paigham aur exit code 1 ke saath **build fail kiya**, to koi image nahi bani aur kuch push ya deploy nahi ho sakta tha.
+- Mushtarak `base` stage test hua code aur ship hua code yaksaan rakhta: dono usi `COPY src/` layer se shuru hote.
+- Kuch teams tests Docker se bahar chalati. Stage me chalana environment ko production se milne ki zamanat deta, thori zyada pechida Dockerfiles ki qeemat par.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Shipping the build environment">
+
+```text
+FROM node:24
+COPY . .
+RUN npm install && npm run build
+CMD ["npx", "serve", "dist"]        # dev dependencies, source and cache all ship
+```
+
+</Bad>
+<Good title="Build stage, slim runtime">
+
+```text
+FROM node:24-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+FROM nginx:1.29-alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Copying everything from the build stage">
+
+```text
+COPY --from=build / /              # brings the whole toolchain back
+```
+
+</Bad>
+<Good title="Copy only the artifact">
+
+```text
+COPY --from=build /out/hello-go /hello-go
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Dynamic binaries on scratch**: without `CGO_ENABLED=0` or the right libraries, the binary fails with "no such file or directory".
+- **Missing CA certificates or time zones** in scratch images when the app makes HTTPS calls or formats local times; copy them from the build stage.
+- **Referring to stages by number** (`--from=0`) instead of names, which breaks when stages are reordered.
+- **Secrets in the build stage**: they're not in the final image, but they are in the build cache and any image built from that stage.
+- **Alpine surprises**: musl libc behaves differently from glibc for some Python wheels and native modules.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Scratch par dynamic binaries**: `CGO_ENABLED=0` ya sahi libraries ke baghair binary "no such file or directory" ke saath fail hoti.
+- Jab app HTTPS calls kare ya local waqt format kare to scratch images me **CA certificates ya time zones ghayab**; inhe build stage se copy karein.
+- Naamon ke bajaye **number se stages ka hawala** (`--from=0`), jo tarteeb badalne par toot-ta.
+- **Build stage me secrets**: final image me nahi, lekin build cache aur us stage se bani har image me hain.
+- **Alpine ki hairaniyan**: musl libc kuch Python wheels aur native modules ke liye glibc se mukhtalif chalti.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Which stages does a target build?">
+
+<Tr>
+<En>
+Parse a Dockerfile with five stages, record which stages each one depends on through `FROM` and `COPY --from`, and list what BuildKit would build for `--target final` and `--target test`.
+</En>
+<Ur>
+Paanch stages wali Dockerfile parse karein, `FROM` aur `COPY --from` ke zariye har stage kis par munhasir hai record karein, aur list karein ke `--target final` aur `--target test` ke liye BuildKit kya banayega.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Which stages does BuildKit build for a given --target? Follow FROM and COPY --from links.
+import re
+dockerfile = """
+FROM node:24-alpine AS deps
+COPY package.json package-lock.json ./
+RUN npm ci
+FROM deps AS build
+COPY . .
+RUN npm run build
+FROM deps AS test
+COPY . .
+RUN npm test
+FROM node:24-alpine AS docs
+RUN echo building docs
+FROM nginx:1.29-alpine AS final
+COPY --from=build /app/dist /usr/share/nginx/html
+"""
+stages, needs, current = [], {}, None
+for line in dockerfile.strip().splitlines():
+    m = re.match(r"FROM (\S+) AS (\S+)", line)
+    if m:
+        current = m.group(2); stages.append(current); needs[current] = set()
+        if m.group(1) in needs:
+            needs[current].add(m.group(1))
+    m = re.search(r"--from=(\S+)", line)
+    if m:
+        needs[current].add(m.group(1))
+
+def required(target):
+    out = []
+    for dep in sorted(needs[target]):
+        out += [s for s in required(dep) if s not in out]
+    return out + [target]
+
+for target in ("final", "test"):
+    built = required(target)
+    print(f"--target {target:<6} builds {', '.join(built)}; skips {', '.join(s for s in stages if s not in built)}")
+
+# --target final  builds deps, build, final; skips test, docs
+# --target test   builds deps, test; skips build, docs, final
+```
+
+Unused stages like `docs` cost nothing in a normal build, so you can keep helper stages in the same Dockerfile. The older legacy builder built every stage up to the target; BuildKit builds only the dependency graph.
+
+</En>
+<Ur>
+
+```text
+# Which stages does BuildKit build for a given --target? Follow FROM and COPY --from links.
+import re
+dockerfile = """
+FROM node:24-alpine AS deps
+COPY package.json package-lock.json ./
+RUN npm ci
+FROM deps AS build
+COPY . .
+RUN npm run build
+FROM deps AS test
+COPY . .
+RUN npm test
+FROM node:24-alpine AS docs
+RUN echo building docs
+FROM nginx:1.29-alpine AS final
+COPY --from=build /app/dist /usr/share/nginx/html
+"""
+stages, needs, current = [], {}, None
+for line in dockerfile.strip().splitlines():
+    m = re.match(r"FROM (\S+) AS (\S+)", line)
+    if m:
+        current = m.group(2); stages.append(current); needs[current] = set()
+        if m.group(1) in needs:
+            needs[current].add(m.group(1))
+    m = re.search(r"--from=(\S+)", line)
+    if m:
+        needs[current].add(m.group(1))
+
+def required(target):
+    out = []
+    for dep in sorted(needs[target]):
+        out += [s for s in required(dep) if s not in out]
+    return out + [target]
+
+for target in ("final", "test"):
+    built = required(target)
+    print(f"--target {target:<6} builds {', '.join(built)}; skips {', '.join(s for s in stages if s not in built)}")
+
+# --target final  builds deps, build, final; skips test, docs
+# --target test   builds deps, test; skips build, docs, final
+```
+
+`docs` jaisi ghair istemal stages aam build me kuch kharch nahi karti, to aap helper stages usi Dockerfile me rakh sakte. Purana legacy builder target tak har stage banata tha; BuildKit sirf dependency graph banata.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="What does image size cost?">
+
+<Tr>
+<En>
+For a 40-node cluster with 12 deploys a day and 50 MB/s per node, compare the pull time per node and the data transferred per day for three image sizes.
+</En>
+<Ur>
+12 deploys rozana aur har node par 50 MB/s wale 40-node cluster ke liye teen image sizes ka har node par pull waqt aur rozana bheja gaya data milayen.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# What does image size cost? Pull time across a cluster for each deploy
+nodes, deploys_per_day, bandwidth_mb_s = 40, 12, 50
+images = {"single-stage (toolchain)": 515.7, "multi-stage on slim base": 48.0, "multi-stage on scratch": 7.9}
+for name, mb in images.items():
+    daily_gb = nodes * mb * deploys_per_day / 1000
+    print(f"{name:<26} {mb:6.1f} MB  pull per node {mb / bandwidth_mb_s:5.1f} s  data per day {daily_gb:6.1f} GB")
+
+# single-stage (toolchain)    515.7 MB  pull per node  10.3 s  data per day  247.5 GB
+# multi-stage on slim base     48.0 MB  pull per node   1.0 s  data per day   23.0 GB
+# multi-stage on scratch        7.9 MB  pull per node   0.2 s  data per day    3.8 GB
+```
+
+This is the worst case, ignoring layers already cached on the nodes, but it shows why size matters for autoscaling: a new node pulling a 500 MB image waits ten seconds or more before your app even starts.
+
+</En>
+<Ur>
+
+```text
+# What does image size cost? Pull time across a cluster for each deploy
+nodes, deploys_per_day, bandwidth_mb_s = 40, 12, 50
+images = {"single-stage (toolchain)": 515.7, "multi-stage on slim base": 48.0, "multi-stage on scratch": 7.9}
+for name, mb in images.items():
+    daily_gb = nodes * mb * deploys_per_day / 1000
+    print(f"{name:<26} {mb:6.1f} MB  pull per node {mb / bandwidth_mb_s:5.1f} s  data per day {daily_gb:6.1f} GB")
+
+# single-stage (toolchain)    515.7 MB  pull per node  10.3 s  data per day  247.5 GB
+# multi-stage on slim base     48.0 MB  pull per node   1.0 s  data per day   23.0 GB
+# multi-stage on scratch        7.9 MB  pull per node   0.2 s  data per day    3.8 GB
+```
+
+Ye sab se bura andaza hai, nodes par pehle se cached layers nazar andaaz kar ke, lekin dikhata ke autoscaling ke liye size kyun aham: 500 MB image pull karta naya node aap ki app shuru hone se pehle das second ya zyada intezar karta.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Which stage becomes the image by default?">
+<Option>The first</Option>
+<Option correct>The last</Option>
+<Option>The biggest</Option>
+<Explanation>Unless --target chooses another.</Explanation>
+</Question>
+<Question q="How do files move from a build stage to the final stage?">
+<Option>Automatically</Option>
+<Option correct>COPY --from=build</Option>
+<Option>Through a volume</Option>
+<Explanation>Stages are independent otherwise.</Explanation>
+</Question>
+<Question q="Why can a Go binary run on FROM scratch?">
+<Option>scratch contains Go</Option>
+<Option correct>It is built static with CGO_ENABLED=0</Option>
+<Option>scratch is Alpine</Option>
+<Explanation>No shared libraries are needed.</Explanation>
+</Question>
+<Question q="What does docker build --target test do?">
+<Option>Deletes the test stage</Option>
+<Option correct>Builds the test stage and what it depends on</Option>
+<Option>Runs the final image's tests</Option>
+<Explanation>Useful for CI.</Explanation>
+</Question>
+<Question q="What's a downside of a scratch or distroless final image?">
+<Option>It is larger</Option>
+<Option correct>No shell for debugging inside the container</Option>
+<Option>It can't run as non-root</Option>
+<Explanation>Use debug containers instead.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Several FROM lines make stages; the last one is the image unless you use --target.
+- Build with all the tools, then COPY --from only the result into a small final base.
+- Smaller images pull faster and expose less to attackers.
+- Pick scratch, distroless, alpine or slim based on runtime needs and debugging habits.
+- A test stage lets CI run tests with --target while the normal build skips it.
+
+</En>
+<Ur>
+
+- Kai FROM lines stages banati; aakhri image hai jab tak --target na ho.
+- Saare tools ke saath build, phir sirf nateeja COPY --from se chhoti final base me.
+- Chhoti images tez pull hoti aur hamla karne walon ko kam dikhati.
+- Runtime zaroorat aur debugging aadaton ke hisaab se scratch, distroless, alpine ya slim chunein.
+- Test stage CI ko --target se tests chalane deta jabke aam build use chhor deta.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about multi-stage builds">
+
+**Parallel stages.** BuildKit builds independent stages at the same time, for example compiling the backend while the frontend bundles.
+
+**Cross-compilation.** With `FROM --platform=$BUILDPLATFORM` in the build stage and `GOOS`/`GOARCH` from `TARGETOS`/`TARGETARCH`, one fast native build produces binaries for every platform.
+
+**Python virtual environments.** Create a venv in a builder stage with compilers available, then copy `/opt/venv` into a slim final stage without build tools.
+
+**Distroless debug variants.** Distroless images offer `:debug` tags with a busybox shell for troubleshooting.
+
+**Exporting files.** `docker build --output type=local,dest=out .` copies the result of a stage to your machine instead of making an image, handy for building release binaries.
+
+</DeepDive>
+
+<DeepDive title="Real world: the 1.2 GB frontend">
+
+A team's React app image was 1.2 GB because it was based on the full Node image, ran `npm install` with dev dependencies and served the files with a development server.
+
+Autoscaling during a sale was slow: new nodes took almost a minute to pull the image, and a security scan reported hundreds of vulnerabilities, most in build tools the app never used at runtime.
+
+What they changed:
+
+1. A build stage runs `npm ci` and `npm run build`.
+2. The final stage is `nginx` with only the `dist` folder copied in: about 50 MB.
+3. Scan findings dropped to a handful, and new nodes became ready in seconds.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **No compilers or package managers in production images** limit what an intruder can do.
+- **Fewer packages, fewer CVEs**: minimal final bases shrink scanner reports and patching work.
+- **Secrets used in build stages** still leak through cache and intermediate images; use build secret mounts.
+- **Run as a numeric non-root user**, especially on scratch where no user database exists.
+- **Rebuild regularly**: base images in every stage, including builders, receive security updates.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is a multi-stage build and why use it?">
+A Dockerfile with multiple FROM stages, where build tools live in early stages and only the needed artifacts are copied into the final stage. It produces smaller, more secure images while keeping one Dockerfile.
+</QA>
+
+<QA q="How do you copy files between stages?">
+With COPY --from=stage-name source destination. You can also copy from any external image with COPY --from=image:tag.
+</QA>
+
+<QA q="What does --target do?">
+It builds the named stage and the stages it depends on, and outputs that stage as the image, which is useful for test or debug stages.
+</QA>
+
+<QA q="When would you use scratch versus distroless versus alpine?">
+Scratch for fully static binaries, distroless when you need a language runtime but no shell or package manager, and alpine or slim when you need a small but complete OS for tools or debugging.
+</QA>
+
+<QA q="How would you containerise a Python app with native dependencies efficiently?">
+Use a builder stage with compilers to install dependencies into a virtual environment or wheels, then copy the venv into a slim final stage without build tools, running as a non-root user.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Multi-stage build">Dockerfile with several stages.</Term>
+  <Term name="Stage">Section starting with FROM.</Term>
+  <Term name="AS">Stage name.</Term>
+  <Term name="COPY --from">Copy from a stage or image.</Term>
+  <Term name="--target">Build a chosen stage.</Term>
+  <Term name="Build stage">Environment with build tools.</Term>
+  <Term name="Final stage">What ships.</Term>
+  <Term name="Test stage">Stage that runs tests.</Term>
+  <Term name="scratch">Empty base image.</Term>
+  <Term name="Distroless">Runtime-only image.</Term>
+  <Term name="Static binary">No shared library needs.</Term>
+  <Term name="CGO_ENABLED=0">Pure Go build.</Term>
+  <Term name="Attack surface">Exploitable parts.</Term>
+  <Term name="Toolchain">Compilers and build tools.</Term>
+  <Term name="BuildKit">Docker's build engine.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add a `test` stage with `go test` to the Go example.
+2. Remove `CGO_ENABLED=0` and see what happens on scratch.
+3. Use `docker build --output type=local,dest=bin --target build .` to export the binary.
+4. Convert one of your Node.js projects to build in one stage and serve from nginx.
+5. Compare `docker images` sizes before and after.
+
+</DeepDive>
+
+Next: **Volumes and Persistent Data**: keeping data when containers come and go.
