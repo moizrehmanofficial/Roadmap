@@ -1,0 +1,741 @@
+---
+title: "Container Best Practices"
+summary: "You now know how to build images, store data, connect containers and run stacks with Compose. This lesson pulls the habits together into a checklist for containers that are small, secure, observable and easy to operate. Learn from zero the image practices (pinned and minimal bases, multi-stage builds, no secrets, scanning and regular rebuilds, labels and tags), the runtime practices (one process per container, non-root users, dropped Linux capabilities, no-new-privileges, read-only filesystems, memory, CPU and process limits, health checks, never privileged, never mounting the Docker socket), and the operational ones (logs to stdout, configuration from the environment, graceful shutdown, stateless containers with data in volumes, and treating containers as cattle rather than pets). See how the CIS Docker Benchmark and tools like Docker Bench, Trivy and Grype turn these into automated checks. Then run the same probes in a default container and a hardened one and watch the hardened one refuse to write system files, change ownership or start more than its process limit allows. Next write an audit script that inspects running containers and scores them against ten best-practice checks. Includes triaging a vulnerability scan report and sizing memory limits from real usage. Verified with Docker Engine 29.10, alpine:3.20 and Python 3.13."
+level: intermediate
+minutes: 25
+prerequisites: ["Docker Compose"]
+tags: ["devops", "docker", "security", "best practices", "hardening"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Good containers follow a few simple principles. **Images** should be **small and predictable**: a pinned, minimal base image (slim, alpine, distroless or scratch), multi-stage builds so build tools stay behind, dependency files copied before code for good caching, no secrets in any layer, and regular **rebuilds** so security patches in the base image actually reach you. **Scan** images with tools such as Trivy, Grype or Docker Scout, and tag them with versions and commit SHAs rather than relying on `latest`. At **runtime**, a container should have the **least privilege** it needs: run as a **non-root user**, drop Linux **capabilities** (`--cap-drop ALL`, adding back only what's required), set `no-new-privileges` so programs can't gain more rights, use a **read-only root filesystem** with tmpfs or volumes for the few writable paths, and set **limits** on memory, CPU and number of processes so one container can't starve the host. **Never** run `--privileged` or mount the Docker socket into an ordinary container: both are close to giving it root on the host. Operationally, run **one main process** per container, write **logs to stdout and stderr**, read **configuration from the environment**, handle **SIGTERM** for graceful shutdown, add a **health check**, and keep containers **stateless** so you can replace them at any time: cattle, not pets. The **CIS Docker Benchmark** collects these into a standard, and tools like Docker Bench for Security and admission policies in Kubernetes check them automatically.
+</En>
+<Ur>
+Achhe containers chand saade usool follow karte. **Images** **chhoti aur peshgoi ke qabil** honi chahiye: pinned, minimal base image (slim, alpine, distroless ya scratch), multi-stage builds taa ke build tools peeche rahein, achhe caching ke liye code se pehle dependency files copy, kisi layer me secrets nahi, aur base image ke security patches waqai aap tak pohanchne ke liye mustaqil **rebuilds**. Images ko Trivy, Grype ya Docker Scout jaise tools se **scan** karein, aur `latest` par bharosa karne ke bajaye versions aur commit SHAs se tag karein. **Runtime** par container ko utna hi **kam ikhtiyar** mile jitna chahiye: **non-root user** ki tarah chalayen, Linux **capabilities** girayen (`--cap-drop ALL`, sirf zaroori wapas jorein), `no-new-privileges` set karein taa ke programs zyada huqooq na le sakein, chand likhne wale paths ke liye tmpfs ya volumes ke saath **read-only root filesystem**, aur memory, CPU aur processes ki tadad par **limits** taa ke ek container host ko bhooka na rakhe. Aam container me **kabhi** `--privileged` na chalayen ya Docker socket mount na karein: dono use host par root dene ke qareeb hain. Operational tor par har container me **ek main process**, **logs stdout aur stderr** par, **configuration environment se**, graceful shutdown ke liye **SIGTERM** sambhalna, **health check** jorna, aur containers **stateless** rakhna taa ke kabhi bhi badal sakein: cattle, pets nahi. **CIS Docker Benchmark** inhe standard me jama karta, aur Docker Bench for Security aur Kubernetes ki admission policies jaise tools inhe khud check karte.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Area | Practice | How |
+| --- | --- | --- |
+| **Image** | minimal, pinned base | `FROM python:3.13-slim` |
+| **Image** | build tools left behind | multi-stage builds |
+| **Image** | known vulnerabilities found | Trivy / Grype / Scout in CI |
+| **Runtime** | non-root | `USER 10001` / `--user` |
+| **Runtime** | fewer kernel powers | `--cap-drop ALL`, `no-new-privileges` |
+| **Runtime** | immutable filesystem | `--read-only` + `--tmpfs /tmp` |
+| **Runtime** | resource limits | `--memory`, `--cpus`, `--pids-limit` |
+| **Operations** | health and shutdown | HEALTHCHECK, exec-form CMD, SIGTERM |
+| **Operations** | observability | logs to stdout/stderr |
+
+</En>
+<Ur>
+
+| Shoba | Tareeqa | Kaise |
+| --- | --- | --- |
+| **Image** | minimal, pinned base | `FROM python:3.13-slim` |
+| **Image** | build tools peeche | multi-stage builds |
+| **Image** | maloom kamzoriyan pakarna | CI me Trivy / Grype / Scout |
+| **Runtime** | non-root | `USER 10001` / `--user` |
+| **Runtime** | kam kernel taaqat | `--cap-drop ALL`, `no-new-privileges` |
+| **Runtime** | na badalne wala filesystem | `--read-only` + `--tmpfs /tmp` |
+| **Runtime** | resource limits | `--memory`, `--cpus`, `--pids-limit` |
+| **Operations** | sehat aur band hona | HEALTHCHECK, exec-form CMD, SIGTERM |
+| **Operations** | nigrani | logs stdout/stderr par |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Most container incidents come from defaults: root, writable filesystems, no limits.
+- Least privilege turns an app bug into a contained problem instead of a host takeover.
+- Predictable, stateless containers make deploys, scaling and recovery routine.
+
+</En>
+<Ur>
+
+- Zyada tar container waqiat defaults se aate: root, likhne wale filesystems, limits nahi.
+- Kam ikhtiyar app ke bug ko host par qabze ke bajaye mehdood masle me badalta.
+- Peshgoi ke qabil, stateless containers deploys, scaling aur bahali ko mamool banate.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Extra step |
+| --- | --- |
+| app needs to bind port 80 as non-root | listen on 8080, or add only `NET_BIND_SERVICE` |
+| app writes temp files | `--tmpfs /tmp` with `--read-only` |
+| monitoring agent needs host access | document and isolate it; it's the exception |
+| CI/CD builds images | scan, sign and fail on critical findings |
+| many services | enforce policies centrally (Kubernetes admission control) |
+
+</En>
+<Ur>
+
+| Soorat e haal | Izafi qadam |
+| --- | --- |
+| app ko non-root ki tarah port 80 bind karna | 8080 par sunein, ya sirf `NET_BIND_SERVICE` jorein |
+| app aarzi files likhe | `--read-only` ke saath `--tmpfs /tmp` |
+| monitoring agent ko host access chahiye | document aur alag karein; ye istisna hai |
+| CI/CD images banaye | scan, sign aur critical findings par fail |
+| bohat si services | policies markazi tor par lagayen (Kubernetes admission control) |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+docker run -d \
+  --user 10001:10001 \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --memory 256m --cpus 0.5 --pids-limit 100 \
+  --health-cmd "wget -qO- localhost:8080/health || exit 1" \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  registry.example.com/shop-api:2.4.0
+```
+
+</En>
+<Ur>
+
+```text
+docker run -d \
+  --user 10001:10001 \
+  --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --memory 256m --cpus 0.5 --pids-limit 100 \
+  --health-cmd "wget -qO- localhost:8080/health || exit 1" \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  registry.example.com/shop-api:2.4.0
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a hotel giving keys to contractors**.
+
+- A careless hotel hands every contractor the **master key** (root, privileged). If one is dishonest or loses the key, every room is exposed.
+- A careful hotel gives a painter a key to **one room** (non-root), no access to the electrical cabinet (dropped capabilities), says "you may not copy keys" (no-new-privileges), and covers the furniture in plastic (read-only filesystem) with one drop cloth for mess (tmpfs).
+- It also limits how much **paint and how many helpers** each contractor can bring (memory, CPU, process limits), so one job can't take over the building.
+- And it checks every contractor's **references** before they arrive (image scanning) and asks for fresh ones each season (rebuilds).
+
+</En>
+<Ur>
+
+**Hotel jo contractors ko chabiyan deta** socheyn.
+
+- Laparwah hotel har contractor ko **master key** (root, privileged) deta. Agar ek be-imaan ho ya chabi kho de, har kamra khula.
+- Mohtaat hotel painter ko **ek kamre** ki chabi (non-root) deta, bijli ki almari tak rasai nahi (girayi gayi capabilities), kehta "chabiyan copy nahi kar sakte" (no-new-privileges), aur furniture plastic se dhanpta (read-only filesystem) gandagi ke liye ek kapre ke saath (tmpfs).
+- Ye har contractor ke laye **rang aur madadgaron** ki miqdar bhi mehdood karta (memory, CPU, process limits), taa ke ek kaam poori building par qabza na kare.
+- Aur aane se pehle har contractor ke **hawale** check karta (image scanning) aur har mausam naye maangta (rebuilds).
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Least privilege** | Only the rights that are needed | non-root, no capabilities |
+| **Linux capability** | One piece of root's power | CHOWN, NET_RAW |
+| **--cap-drop ALL** | Remove all capabilities | add back one if needed |
+| **no-new-privileges** | Block gaining rights via setuid | security option |
+| **Privileged container** | Almost full host access | `--privileged` (avoid) |
+| **Read-only root filesystem** | Container can't change its files | `--read-only` |
+| **pids limit** | Maximum number of processes | `--pids-limit 20` |
+| **Vulnerability scanner** | Finds known CVEs in images | Trivy, Grype |
+| **CIS Docker Benchmark** | Standard security checklist | Docker Bench |
+| **Stateless** | Keeps no important data inside | data in volumes or services |
+| **Cattle, not pets** | Replace instances instead of nursing them | redeploy, don't patch inside |
+| **Docker socket** | API endpoint controlling the daemon | /var/run/docker.sock |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Least privilege** | Sirf zaroori huqooq | non-root, capabilities nahi |
+| **Linux capability** | Root ki taaqat ka ek hissa | CHOWN, NET_RAW |
+| **--cap-drop ALL** | Saari capabilities hatao | zaroorat ho to ek wapas |
+| **no-new-privileges** | setuid se huqooq lena band | security option |
+| **Privileged container** | Taqreeban poori host rasai | `--privileged` (bachein) |
+| **Read-only root filesystem** | Container apni files na badle | `--read-only` |
+| **pids limit** | Processes ki zyada se zyada tadad | `--pids-limit 20` |
+| **Vulnerability scanner** | Images me maloom CVEs dhoondta | Trivy, Grype |
+| **CIS Docker Benchmark** | Standard security checklist | Docker Bench |
+| **Stateless** | Andar koi aham data nahi | data volumes ya services me |
+| **Cattle, not pets** | Instances paalne ke bajaye badlo | redeploy, andar patch nahi |
+| **Docker socket** | Daemon control karne wala API | /var/run/docker.sock |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Default versus hardened at runtime">
+
+<Tr>
+<En>
+`try` runs the same probes inside Alpine: it tries to write a file in `/etc`, to change ownership of `/tmp`, then starts 60 background `sleep` processes and counts how many processes exist. It runs once with Docker's defaults and once hardened: non-root user, read-only root with a tmpfs, all capabilities dropped, no-new-privileges, and limits of 20 processes, 64 MB of memory and half a CPU. Finally `docker inspect` shows the hardened settings.
+</En>
+<Ur>
+`try` Alpine ke andar wohi jaanchen chalata: `/etc` me file likhne, `/tmp` ki milkiyat badalne ki koshish, phir 60 background `sleep` processes shuru kar ke processes ginta. Ye ek dafa Docker ke defaults ke saath aur ek dafa hardened chalta: non-root user, tmpfs ke saath read-only root, saari capabilities giri hui, no-new-privileges, aur 20 processes, 64 MB memory aur aadhe CPU ki limits. Aakhir me `docker inspect` hardened settings dikhata.
+</Ur>
+</Tr>
+
+```bash
+try() {   # $1 = label, rest = docker run options; runs three small probes inside alpine
+  docker run --rm "${@:2}" alpine:3.20 sh -c '
+    w=$(touch /etc/probe 2>/dev/null && echo yes || echo no)
+    c=$(chown 1:1 /tmp 2>/dev/null && echo yes || echo no)
+    printf "uid=%s  write /etc: %s  chown: %s  " "$(id -u)" "$w" "$c"
+    ( for i in $(seq 1 60); do sleep 30 & done ) 2>/dev/null
+    set -- /proc/[0-9]*
+    echo "processes after starting 60 sleeps: $#"
+  ' 2>/dev/null | sed "s/^/$1 /"
+}
+try "default   " 
+try "hardened  " --user 10001:10001 --read-only --tmpfs /tmp --cap-drop ALL \
+    --security-opt no-new-privileges --pids-limit 20 --memory 64m --cpus 0.5
+echo "limits on the hardened container:"
+docker run -d --name hardened --user 10001:10001 --read-only --tmpfs /tmp --cap-drop ALL \
+  --security-opt no-new-privileges --pids-limit 20 --memory 64m --cpus 0.5 alpine:3.20 sleep 60 >/dev/null
+docker inspect hardened --format '  memory={{.HostConfig.Memory}} nanoCPUs={{.HostConfig.NanoCpus}} pids={{.HostConfig.PidsLimit}} capDrop={{.HostConfig.CapDrop}} readOnly={{.HostConfig.ReadonlyRootfs}} securityOpt={{.HostConfig.SecurityOpt}}'
+docker rm -f hardened >/dev/null
+```
+
+```text output
+default    uid=0  write /etc: yes  chown: yes  processes after starting 60 sleeps: 61
+hardened   uid=10001  write /etc: no  chown: no  processes after starting 60 sleeps: 19
+limits on the hardened container:
+  memory=67108864 nanoCPUs=500000000 pids=20 capDrop=[ALL] readOnly=true securityOpt=[no-new-privileges]
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The **default** container ran as **uid 0**, could write into `/etc` and change file ownership, and started all 60 processes. Docker's defaults already drop some capabilities, but root inside a writable container can still do a lot.
+- The **hardened** container ran as **uid 10001**. Writing to `/etc` failed (non-root and a read-only filesystem), and `chown` failed (no CHOWN capability, not root).
+- The **process limit** stopped it at **19** processes, under the limit of 20, which is exactly what protects a host from a fork bomb or a runaway worker pool.
+- `docker inspect` confirms memory (64 MiB in bytes), CPU (0.5 as nano-CPUs), pids, dropped capabilities, read-only root and the security option. The same settings exist in Compose (`user`, `read_only`, `cap_drop`, `security_opt`, `mem_limit`, `pids_limit`) and in Kubernetes `securityContext` and `resources`.
+- Most apps run fine like this. When one doesn't, add back the single capability or writable path it needs, rather than dropping hardening altogether.
+
+</En>
+<Ur>
+
+- **Default** container **uid 0** ki tarah chala, `/etc` me likh aur files ki milkiyat badal saka, aur saare 60 processes shuru kiye. Docker ke defaults pehle hi kuch capabilities girate, lekin likhne wale container ke andar root ab bhi bohat kuch kar sakta.
+- **Hardened** container **uid 10001** ki tarah chala. `/etc` me likhna fail hua (non-root aur read-only filesystem), aur `chown` fail hua (CHOWN capability nahi, root nahi).
+- **Process limit** ne use **19** processes par rok diya, 20 ki had ke andar, jo bilkul host ko fork bomb ya be-qabu worker pool se bachata.
+- `docker inspect` memory (bytes me 64 MiB), CPU (nano-CPUs ki tarah 0.5), pids, giri capabilities, read-only root aur security option ki tasdeeq karta. Yahi settings Compose (`user`, `read_only`, `cap_drop`, `security_opt`, `mem_limit`, `pids_limit`) aur Kubernetes `securityContext` aur `resources` me hain.
+- Zyada tar apps aise theek chalti. Jab koi na chale, poori hardening chhorne ke bajaye wahi ek capability ya likhne wala path wapas jorein jo use chahiye.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Audit running containers">
+
+<Tr>
+<En>
+Two containers run side by side: `legacy-app`, started the careless way (`:latest`, privileged, port on all interfaces), and `tidy-app`, started with the hardened options plus a health check and a localhost-only port. `audit.py` reads each one with `docker inspect` and scores it against ten checks.
+</En>
+<Ur>
+Do containers saath saath chalte: `legacy-app`, laparwahi se shuru (`:latest`, privileged, har interface par port), aur `tidy-app`, hardened options plus health check aur sirf localhost port ke saath. `audit.py` har ek ko `docker inspect` se parh kar das jaanchon par number deta.
+</Ur>
+</Tr>
+
+```bash
+docker rm -f legacy-app tidy-app >/dev/null 2>&1
+docker tag alpine:3.20 legacy:latest
+docker run -d --name legacy-app -p 9090:80 --privileged legacy:latest sleep 300 >/dev/null
+docker run -d --name tidy-app -p 127.0.0.1:9091:80 --user 10001:10001 --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges --pids-limit 100 --memory 128m \
+  --health-cmd "true" --health-interval 5s alpine:3.20 sleep 300 >/dev/null
+
+cat > audit.py <<'PY'
+# Audit running containers against a container best-practice checklist
+import json, subprocess, sys
+for name in sys.argv[1:]:
+    c = json.loads(subprocess.run(["docker", "inspect", name], capture_output=True, text=True).stdout)[0]
+    hc, cfg = c["HostConfig"], c["Config"]
+    checks = {
+        "runs as non-root":            cfg["User"] not in ("", "0", "root"),
+        "not privileged":              not hc["Privileged"],
+        "capabilities dropped":        "ALL" in (hc["CapDrop"] or []),
+        "no-new-privileges":           "no-new-privileges" in " ".join(hc["SecurityOpt"] or []),
+        "read-only root filesystem":   hc["ReadonlyRootfs"],
+        "memory limit":                hc["Memory"] > 0,
+        "process limit":               (hc["PidsLimit"] or 0) > 0,
+        "image tag pinned":            not cfg["Image"].endswith(":latest"),
+        "healthcheck defined":         cfg.get("Healthcheck") is not None,
+        "published ports on localhost": all(b["HostIp"] == "127.0.0.1" for bs in (hc["PortBindings"] or {}).values() for b in bs),
+    }
+    passed = sum(checks.values())
+    print(f"{name}: {passed}/{len(checks)}")
+    for check, ok in checks.items():
+        if not ok:
+            print(f"  FAIL {check}")
+PY
+python3 audit.py legacy-app tidy-app
+docker rm -f legacy-app tidy-app >/dev/null
+docker rmi legacy:latest >/dev/null
+```
+
+```text output
+legacy-app: 0/10
+  FAIL runs as non-root
+  FAIL not privileged
+  FAIL capabilities dropped
+  FAIL no-new-privileges
+  FAIL read-only root filesystem
+  FAIL memory limit
+  FAIL process limit
+  FAIL image tag pinned
+  FAIL healthcheck defined
+  FAIL published ports on localhost
+tidy-app: 10/10
+```
+
+<Happened>
+<Tr>
+<En>
+
+- `legacy-app` failed **all ten** checks. The worst is `--privileged`: it gives the container nearly every capability and access to host devices, so escaping to the host becomes easy.
+- `tidy-app` passed **10/10** with the same base image. Hardening is mostly a matter of flags and a few Dockerfile lines, not a different technology.
+- Everything the script checks is visible through `docker inspect`, so the same idea scales to CI checks on Compose files and to policy engines like Kyverno or OPA Gatekeeper that reject non-compliant pods in Kubernetes.
+- The check "published ports on localhost" assumes a reverse proxy in front. A public web server legitimately listens on all interfaces; the point is that every exposed port is a decision, not an accident.
+- Docker Bench for Security runs the CIS Docker Benchmark checks against a whole host, including daemon settings, in one go.
+
+</En>
+<Ur>
+
+- `legacy-app` **saari das** jaanchon me fail hua. Sab se bura `--privileged` hai: ye container ko taqreeban har capability aur host devices tak rasai deta, to host par nikal jana aasaan ho jata.
+- `tidy-app` usi base image ke saath **10/10** pass hua. Hardening zyada tar flags aur Dockerfile ki chand lines ka maamla hai, koi alag technology nahi.
+- Script jo kuch check karta `docker inspect` se nazar aata, to yahi khayal Compose files par CI checks aur Kubernetes me Kyverno ya OPA Gatekeeper jaise policy engines tak barhta jo ghair compliant pods rad karte.
+- "published ports on localhost" jaanch aage reverse proxy farz karti. Public web server jaiz tor par har interface par sunta; nukta ye ke har khula port faisla ho, ittefaq nahi.
+- Docker Bench for Security ek hi dafa poore host par CIS Docker Benchmark jaanchen chalata, daemon settings samet.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Giving containers the keys to the host">
+
+```text
+docker run --privileged -v /var/run/docker.sock:/var/run/docker.sock -v /:/host ci-runner
+```
+
+</Bad>
+<Good title="Only what the job needs">
+
+```text
+docker run --user 10001 --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp -v "$PWD/workspace":/work ci-runner
+# builds that need Docker use a rootless or remote builder, not the host socket
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Patching a running container">
+
+```text
+docker exec -it shop-api sh -c "apt-get update && apt-get upgrade -y"
+# change is lost on the next deploy and differs from the image everyone else runs
+```
+
+</Bad>
+<Good title="Fix the image, redeploy">
+
+```text
+bump the base image in the Dockerfile -> CI builds, scans and tags 2.4.1 -> roll out
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Building once and never again**, so base image patches never arrive.
+- **Several unrelated processes in one container** managed by a home-made script.
+- **Logs written to files inside the container**, which fill the disk and vanish with it.
+- **No memory limits**, letting one leak take down every container on the host.
+- **Scanning without acting**: reports that nobody triages change nothing.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Ek dafa build aur phir kabhi nahi**, to base image patches kabhi nahi pohanchte.
+- **Ek container me kai ghair mutaliqa processes** jo ghar ka bana script sambhale.
+- **Container ke andar files me likhe logs**, jo disk bharte aur us ke saath ghayab hote.
+- **Memory limits nahi**, jis se ek leak host ke har container ko gira de.
+- **Scan karna lekin amal nahi**: jin reports ko koi nahi dekhta woh kuch nahi badalti.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Triage a scan report">
+
+<Tr>
+<En>
+A scanner found six issues (fictional IDs) in an image, some in the base image and some in app dependencies, some with fixes available. Sort them so fixable, severe ones come first, and suggest an action for each.
+</En>
+<Ur>
+Scanner ne image me chhe masail (fictional IDs) dhoonde, kuch base image me aur kuch app dependencies me, kuch ke fixes dastyab. Inhe aise sort karein ke theek hone wale, sangeen pehle aayen, aur har ek ke liye amal tajweez karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Triage an image scan report (fictional findings): what to fix first?
+findings = [  # (id, package, severity, fix available, where)
+    ("DEMO-2026-0101", "openssl", "CRITICAL", True, "base image"),
+    ("DEMO-2026-0102", "zlib", "HIGH", True, "base image"),
+    ("DEMO-2026-0103", "requests", "HIGH", True, "app dependency"),
+    ("DEMO-2026-0104", "ncurses", "MEDIUM", False, "base image"),
+    ("DEMO-2026-0105", "pyyaml", "LOW", True, "app dependency"),
+    ("DEMO-2026-0106", "perl", "HIGH", False, "base image"),
+]
+rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+for fid, pkg, sev, fix, where in sorted(findings, key=lambda f: (not f[3], rank[f[2]])):
+    action = ("rebuild on a newer base image" if where == "base image" else "bump the dependency") if fix \
+             else "no fix yet: check if the package is even needed, or accept and track the risk"
+    print(f"{sev:<8} {pkg:<9} {where:<14} -> {action}")
+fixable = sum(1 for f in findings if f[3] and f[4] == "base image")
+print(f"{fixable} findings disappear with one base image update")
+
+# CRITICAL openssl   base image     -> rebuild on a newer base image
+# HIGH     zlib      base image     -> rebuild on a newer base image
+# HIGH     requests  app dependency -> bump the dependency
+# LOW      pyyaml    app dependency -> bump the dependency
+# HIGH     perl      base image     -> no fix yet: check if the package is even needed, or accept and track the risk
+# MEDIUM   ncurses   base image     -> no fix yet: check if the package is even needed, or accept and track the risk
+# 2 findings disappear with one base image update
+```
+
+One base image update clears two of the most serious findings, which is why regular rebuilds matter so much. For issues without a fix, the best option is often removing the package entirely with a slimmer base.
+
+</En>
+<Ur>
+
+```text
+# Triage an image scan report (fictional findings): what to fix first?
+findings = [  # (id, package, severity, fix available, where)
+    ("DEMO-2026-0101", "openssl", "CRITICAL", True, "base image"),
+    ("DEMO-2026-0102", "zlib", "HIGH", True, "base image"),
+    ("DEMO-2026-0103", "requests", "HIGH", True, "app dependency"),
+    ("DEMO-2026-0104", "ncurses", "MEDIUM", False, "base image"),
+    ("DEMO-2026-0105", "pyyaml", "LOW", True, "app dependency"),
+    ("DEMO-2026-0106", "perl", "HIGH", False, "base image"),
+]
+rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+for fid, pkg, sev, fix, where in sorted(findings, key=lambda f: (not f[3], rank[f[2]])):
+    action = ("rebuild on a newer base image" if where == "base image" else "bump the dependency") if fix \
+             else "no fix yet: check if the package is even needed, or accept and track the risk"
+    print(f"{sev:<8} {pkg:<9} {where:<14} -> {action}")
+fixable = sum(1 for f in findings if f[3] and f[4] == "base image")
+print(f"{fixable} findings disappear with one base image update")
+
+# CRITICAL openssl   base image     -> rebuild on a newer base image
+# HIGH     zlib      base image     -> rebuild on a newer base image
+# HIGH     requests  app dependency -> bump the dependency
+# LOW      pyyaml    app dependency -> bump the dependency
+# HIGH     perl      base image     -> no fix yet: check if the package is even needed, or accept and track the risk
+# MEDIUM   ncurses   base image     -> no fix yet: check if the package is even needed, or accept and track the risk
+# 2 findings disappear with one base image update
+```
+
+Ek base image update do sab se sangeen daryaftein saaf karta, isi liye mustaqil rebuilds itne aham. Bina fix masail ke liye behtareen hal aksar patli base se package hi hata dena hai.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Size memory limits from usage">
+
+<Tr>
+<En>
+From a day of memory samples for two services, calculate the median, 95th percentile and maximum, and set a limit with 30% headroom over the maximum, rounded up to 32 MB.
+</En>
+<Ur>
+Do services ke ek din ke memory samples se median, 95th percentile aur maximum hisaab karein, aur maximum par 30% gunjaish ke saath limit set karein, 32 MB tak upar gol.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Size memory limits from observed usage instead of guessing
+import statistics
+usage_mb = {  # samples over a busy day
+    "api":    [180, 190, 210, 205, 240, 260, 230, 220, 300, 250],
+    "worker": [90, 95, 400, 110, 100, 98, 420, 105, 95, 100],
+}
+for name, samples in usage_mb.items():
+    p95 = sorted(samples)[int(0.95 * (len(samples) - 1))]
+    limit = int(max(samples) * 1.3 // 32 + 1) * 32          # 30% headroom, rounded up to 32 MB
+    print(f"{name:<7} median {statistics.median(samples):5.0f} MB, p95 {p95} MB, max {max(samples)} MB -> limit {limit} MB")
+
+# api     median   225 MB, p95 260 MB, max 300 MB -> limit 416 MB
+# worker  median   100 MB, p95 400 MB, max 420 MB -> limit 576 MB
+```
+
+The worker's median of 100 MB hides spikes over 400 MB; a limit based on the median would cause regular OOM kills. Measure under realistic load, then revisit limits as the app changes.
+
+</En>
+<Ur>
+
+```text
+# Size memory limits from observed usage instead of guessing
+import statistics
+usage_mb = {  # samples over a busy day
+    "api":    [180, 190, 210, 205, 240, 260, 230, 220, 300, 250],
+    "worker": [90, 95, 400, 110, 100, 98, 420, 105, 95, 100],
+}
+for name, samples in usage_mb.items():
+    p95 = sorted(samples)[int(0.95 * (len(samples) - 1))]
+    limit = int(max(samples) * 1.3 // 32 + 1) * 32          # 30% headroom, rounded up to 32 MB
+    print(f"{name:<7} median {statistics.median(samples):5.0f} MB, p95 {p95} MB, max {max(samples)} MB -> limit {limit} MB")
+
+# api     median   225 MB, p95 260 MB, max 300 MB -> limit 416 MB
+# worker  median   100 MB, p95 400 MB, max 420 MB -> limit 576 MB
+```
+
+Worker ka 100 MB median 400 MB se zyada ke ubhar chhupata; median par mabni limit mustaqil OOM kills paida karti. Haqeeqi bojh me naapein, phir app badalne par limits dobara dekhein.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="Why drop all Linux capabilities?">
+<Option>To make the image smaller</Option>
+<Option correct>So root-like powers aren't available to the app unless added back</Option>
+<Option>To speed up networking</Option>
+<Explanation>Least privilege.</Explanation>
+</Question>
+<Question q="What does --pids-limit protect against?">
+<Option>Memory leaks</Option>
+<Option correct>Runaway process creation such as fork bombs</Option>
+<Option>Slow disks</Option>
+<Explanation>It caps the number of processes.</Explanation>
+</Question>
+<Question q="Why avoid --privileged?">
+<Option>It's slower</Option>
+<Option correct>It gives the container nearly full access to the host</Option>
+<Option>It disables networking</Option>
+<Explanation>Escapes become easy.</Explanation>
+</Question>
+<Question q="How should a vulnerable package in a running container be fixed?">
+<Option>docker exec and upgrade it</Option>
+<Option correct>Update the image, rebuild and redeploy</Option>
+<Option>Restart the container</Option>
+<Explanation>Containers are replaced, not patched.</Explanation>
+</Question>
+<Question q="Where should container logs go?">
+<Option>A file inside the container</Option>
+<Option correct>stdout and stderr</Option>
+<Option>The image</Option>
+<Explanation>The platform collects them.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Small, pinned, multi-stage images without secrets, scanned and rebuilt regularly.
+- Run as non-root with capabilities dropped, no-new-privileges and a read-only root filesystem.
+- Always set memory, CPU and process limits; never use privileged mode or the Docker socket casually.
+- One process, logs to stdout, config from the environment, graceful shutdown and a health check.
+- Replace containers instead of patching them, and check all of this automatically.
+
+</En>
+<Ur>
+
+- Chhoti, pinned, multi-stage images bina secrets, scan aur mustaqil rebuild.
+- Non-root, giri capabilities, no-new-privileges aur read-only root filesystem ke saath chalayen.
+- Hamesha memory, CPU aur process limits; privileged mode ya Docker socket laparwahi se kabhi nahi.
+- Ek process, logs stdout par, config environment se, graceful shutdown aur health check.
+- Containers patch karne ke bajaye badlein, aur ye sab khud check karein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about container best practices">
+
+**Rootless Docker and Podman.** Run the container engine itself as a normal user, so even a container escape lands as an unprivileged user.
+
+**Seccomp and AppArmor.** Docker applies a default seccomp profile that blocks dangerous system calls; custom profiles can tighten it further.
+
+**User namespaces.** Map root inside the container to an unprivileged range on the host with `userns-remap`.
+
+**Image signing and policies.** Sign images in CI and allow only signed images from trusted registries to run.
+
+**SBOMs.** A software bill of materials lists everything in an image, so you can answer "are we affected?" when a new vulnerability is announced.
+
+**Kubernetes equivalents.** `securityContext` (runAsNonRoot, readOnlyRootFilesystem, capabilities, allowPrivilegeEscalation: false), `resources`, and Pod Security Standards.
+
+</DeepDive>
+
+<DeepDive title="Real world: the crypto miner">
+
+A team ran a small image-processing service as root, with no resource limits, on shared hosts. An outdated image library in the base image had a known remote code execution flaw.
+
+An attacker used it to download and start a cryptocurrency miner inside the container. With no CPU limit it consumed every core, slowing all other services on the host, and as root it wrote itself into the container's startup files.
+
+What they changed:
+
+1. Weekly rebuilds with a scan that fails the pipeline on critical findings.
+2. Non-root user, read-only filesystem and dropped capabilities, so the miner couldn't install itself.
+3. CPU, memory and process limits on every container, and alerts on sustained high CPU.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Defence in depth**: image hygiene, runtime restrictions and network segmentation each catch what the others miss.
+- **The Docker socket is root**: anything that can talk to it can start a privileged container.
+- **Patch through rebuilds**: schedule them, don't wait for incidents.
+- **Limit blast radius** with resource limits and separate networks.
+- **Automate checks** with Docker Bench, scanners in CI and admission policies.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="How do you harden a container at runtime?">
+Run as a non-root user, drop all capabilities and add back only what's needed, set no-new-privileges, use a read-only root filesystem with tmpfs for temporary files, set memory, CPU and process limits, avoid privileged mode and host mounts, and publish only necessary ports.
+</QA>
+
+<QA q="Why is mounting the Docker socket into a container dangerous?">
+The socket controls the Docker daemon, which runs as root. A container with access can start new privileged containers and mount the host filesystem, effectively gaining root on the host.
+</QA>
+
+<QA q="How do you keep container images free of known vulnerabilities?">
+Use minimal, pinned base images, scan images in CI and in the registry, rebuild regularly to pick up base image patches, update dependencies, and remove packages you don't need.
+</QA>
+
+<QA q="What does stateless mean for a container and why does it matter?">
+The container keeps no important data inside it; data lives in volumes or external services. This lets you replace, scale or move containers freely without losing anything.
+</QA>
+
+<QA q="What is the CIS Docker Benchmark?">
+A widely used set of security recommendations for Docker hosts, daemons, images and containers, which tools like Docker Bench for Security can check automatically.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Least privilege">Minimum necessary rights.</Term>
+  <Term name="Linux capability">Fragment of root power.</Term>
+  <Term name="cap-drop">Remove capabilities.</Term>
+  <Term name="no-new-privileges">Block privilege escalation.</Term>
+  <Term name="Privileged mode">Near-full host access.</Term>
+  <Term name="Read-only root filesystem">Unwritable container files.</Term>
+  <Term name="Resource limits">Memory, CPU, process caps.</Term>
+  <Term name="pids limit">Process count cap.</Term>
+  <Term name="Vulnerability scanning">Finding known CVEs.</Term>
+  <Term name="CIS Docker Benchmark">Docker security standard.</Term>
+  <Term name="Docker Bench">Benchmark checking tool.</Term>
+  <Term name="Seccomp">System call filter.</Term>
+  <Term name="Rootless containers">Engine running as non-root.</Term>
+  <Term name="Stateless container">No important data inside.</Term>
+  <Term name="SBOM">Software bill of materials.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Run one of your own images with the hardened flags and fix whatever breaks.
+2. Add the same hardening to a `compose.yaml` service.
+3. Extend `audit.py` to flag mounts of `/var/run/docker.sock`.
+4. Scan an image you use with Trivy or Grype and triage the results.
+5. Run Docker Bench for Security on a test machine and read its report.
+
+</DeepDive>
+
+Next: **Kubernetes Architecture**: how a cluster of machines runs containers for you.
