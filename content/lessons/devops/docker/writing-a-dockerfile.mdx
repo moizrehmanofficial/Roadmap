@@ -1,0 +1,841 @@
+---
+title: "Writing a Dockerfile"
+summary: "A Dockerfile is the recipe for a container image: a short text file of instructions that Docker runs from top to bottom. Writing one is easy; writing a good one, small, secure, fast to rebuild and well behaved when it stops, takes a few habits. Learn from zero what each common instruction does (FROM, WORKDIR, COPY, RUN, ENV, ARG, LABEL, USER, EXPOSE, HEALTHCHECK, CMD and ENTRYPOINT), the build context and .dockerignore, shell form versus exec form and why it decides whether your app receives stop signals, how CMD and ENTRYPOINT combine with arguments from docker run, build-time ARG versus runtime ENV, running as a non-root user, health checks, and the mistakes linters like hadolint catch. Then write a Dockerfile for a small Python API, run it as a non-root user with a passing health check, and confirm that the secrets file stayed out of the image. Next see a shell-form CMD ignore docker stop until it is killed, while the exec form stops cleanly, and combine ENTRYPOINT, CMD and a build argument in a small command-line tool. Includes a tiny Dockerfile linter and measuring what .dockerignore saves. Verified with Docker Engine 29.10, python:3.13-slim and Python 3.13."
+level: beginner
+minutes: 30
+prerequisites: ["Images, Layers and Registries"]
+tags: ["devops", "docker", "dockerfile", "containers", "security"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+A **Dockerfile** lists the steps to build an image. `docker build` sends the **build context** (usually the current folder, minus anything in **`.dockerignore`**) to the builder and runs the instructions in order. **`FROM`** picks the base image, pinned to a specific version. **`WORKDIR`** sets the working folder. **`COPY`** brings files from the context into the image, and **`RUN`** executes commands at build time, such as installing packages. **`ENV`** sets environment variables that stay in the image and the running container, while **`ARG`** defines values that exist only during the build (`--build-arg`). **`LABEL`** adds metadata, and **`EXPOSE`** documents the port the app listens on; it doesn't publish it (that's `docker run -p`). **`USER`** switches to a non-root account so the app doesn't run with root powers. **`HEALTHCHECK`** tells Docker how to check that the app works, not just that the process exists. Finally, **`CMD`** and **`ENTRYPOINT`** say what runs when a container starts: `ENTRYPOINT` is the fixed program, `CMD` the default arguments, and arguments after the image name in `docker run` replace `CMD`. Always use the **exec form** (`CMD ["python", "app.py"]`): the **shell form** (`CMD python app.py`) wraps your app in `/bin/sh -c`, so the shell becomes PID 1, the stop signal never reaches your app, and Docker kills it after the grace period. Good Dockerfiles order steps from rarely to often changing, keep secrets out entirely, and can be checked automatically with a linter such as **hadolint**.
+</En>
+<Ur>
+**Dockerfile** image banane ke qadam list karti. `docker build` **build context** (aam tor par maujooda folder, **`.dockerignore`** wali cheezon ke siwa) builder ko bhejta aur hidayaat tarteeb se chalata. **`FROM`** base image chunta, khaas version par pin. **`WORKDIR`** kaam ka folder set karta. **`COPY`** context se files image me laata, aur **`RUN`** build ke waqt commands chalata, jaise packages install. **`ENV`** environment variables set karta jo image aur chalte container me rehte, jabke **`ARG`** sirf build ke dauran ki values (`--build-arg`) bayan karta. **`LABEL`** metadata jorta, aur **`EXPOSE`** document karta ke app kis port par sunti; ye use publish nahi karta (woh `docker run -p` hai). **`USER`** non-root account par switch karta taa ke app root ki taaqat se na chale. **`HEALTHCHECK`** Docker ko batata ke app kaam karti hai ya nahi kaise check kare, sirf process maujood hone ke bajaye. Aakhir me **`CMD`** aur **`ENTRYPOINT`** batate container shuru hone par kya chale: `ENTRYPOINT` muqarrara program, `CMD` default arguments, aur `docker run` me image naam ke baad ke arguments `CMD` ki jagah lete. Hamesha **exec form** (`CMD ["python", "app.py"]`) istemal karein: **shell form** (`CMD python app.py`) aap ki app ko `/bin/sh -c` me lapet-ta, to shell PID 1 ban jata, stop signal kabhi app tak nahi pohanchta, aur Docker grace period ke baad use maar deta. Achhi Dockerfiles qadam kam se zyada badalne ki tarteeb me rakhti, secrets bilkul bahar rakhti, aur **hadolint** jaise linter se khud check ho sakti.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Instruction | Purpose | Example |
+| --- | --- | --- |
+| **FROM** | base image | `FROM python:3.13-slim` |
+| **WORKDIR** | working folder | `WORKDIR /app` |
+| **COPY** | files from context | `COPY app.py .` |
+| **RUN** | command at build time | `RUN useradd ... appuser` |
+| **ENV** | variable in image and container | `ENV PORT=8000` |
+| **ARG** | variable during build only | `ARG APP_VERSION=dev` |
+| **USER** | run as this user | `USER appuser` |
+| **EXPOSE** | document the port | `EXPOSE 8000` |
+| **HEALTHCHECK** | how to test the app | `CMD [...]` hitting /health |
+| **ENTRYPOINT / CMD** | what runs at start | `CMD ["python", "app.py"]` |
+
+</En>
+<Ur>
+
+| Hidayat | Maqsad | Misaal |
+| --- | --- | --- |
+| **FROM** | base image | `FROM python:3.13-slim` |
+| **WORKDIR** | kaam ka folder | `WORKDIR /app` |
+| **COPY** | context se files | `COPY app.py .` |
+| **RUN** | build ke waqt command | `RUN useradd ... appuser` |
+| **ENV** | image aur container me variable | `ENV PORT=8000` |
+| **ARG** | sirf build ke dauran variable | `ARG APP_VERSION=dev` |
+| **USER** | is user ki tarah chalao | `USER appuser` |
+| **EXPOSE** | port document karna | `EXPOSE 8000` |
+| **HEALTHCHECK** | app kaise test ho | /health hit karta `CMD [...]` |
+| **ENTRYPOINT / CMD** | shuru me kya chale | `CMD ["python", "app.py"]` |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- The Dockerfile is the single, reviewable source of how your image is made.
+- Small details decide image size, rebuild speed and security.
+- Correct signals and health checks make containers safe to stop, restart and roll out.
+
+</En>
+<Ur>
+
+- Dockerfile wahid, review ke qabil source hai ke image kaise banti.
+- Chhoti tafseelat image ka size, rebuild ki raftar aur security tay karti.
+- Sahi signals aur health checks containers ko rokne, restart aur roll out ke liye mehfooz banate.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Question | Answer |
+| --- | --- |
+| COPY or ADD? | COPY, unless you need ADD's URL or tar extraction |
+| ENV or ARG? | ARG for build-time choices, ENV for runtime settings |
+| CMD or ENTRYPOINT? | CMD for apps; ENTRYPOINT + CMD for tools that take arguments |
+| Shell or exec form? | exec form for CMD and ENTRYPOINT |
+| Root or not? | non-root USER unless the app truly needs root |
+| Secrets? | never in the Dockerfile; build secrets or runtime env |
+
+</En>
+<Ur>
+
+| Sawal | Jawab |
+| --- | --- |
+| COPY ya ADD? | COPY, jab tak ADD ka URL ya tar kholna na chahiye |
+| ENV ya ARG? | build ke intikhab ke liye ARG, runtime settings ke liye ENV |
+| CMD ya ENTRYPOINT? | apps ke liye CMD; arguments lene wale tools ke liye ENTRYPOINT + CMD |
+| Shell ya exec form? | CMD aur ENTRYPOINT ke liye exec form |
+| Root ya nahi? | non-root USER jab tak app ko waqai root na chahiye |
+| Secrets? | Dockerfile me kabhi nahi; build secrets ya runtime env |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+FROM python:3.13-slim                      pinned base
+ENV PYTHONUNBUFFERED=1 PORT=8000           runtime settings
+WORKDIR /app
+COPY requirements.txt . ; RUN pip install  dependencies first (cached)
+COPY . .                                   code last
+RUN useradd ... ; USER appuser             drop root
+EXPOSE 8000 ; HEALTHCHECK CMD [...]        document port, check health
+CMD ["python", "app.py"]                   exec form: app is PID 1
+.dockerignore: .git .env *.db node_modules
+```
+
+</En>
+<Ur>
+
+```text
+FROM python:3.13-slim                      pinned base
+ENV PYTHONUNBUFFERED=1 PORT=8000           runtime settings
+WORKDIR /app
+COPY requirements.txt . ; RUN pip install  dependencies first (cached)
+COPY . .                                   code last
+RUN useradd ... ; USER appuser             drop root
+EXPOSE 8000 ; HEALTHCHECK CMD [...]        document port, check health
+CMD ["python", "app.py"]                   exec form: app is PID 1
+.dockerignore: .git .env *.db node_modules
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **a recipe card for a meal kit**.
+
+- **FROM** is the store-bought base you start with, like ready-made dough of a named brand and size.
+- **COPY** puts your own ingredients into the box; **RUN** is a step done in the factory, like baking the crust.
+- **.dockerignore** is the list of things that must never go in the box: the shop's cash box keys (`.env`), yesterday's leftovers (`notes.db`).
+- **ENV** is the label on the box ("heat at 200 degrees"), still there when the customer opens it; **ARG** is a note for factory workers only.
+- **CMD** is "how to serve": the default instruction, which a customer can replace. **ENTRYPOINT** is the appliance itself, and the customer only chooses the settings.
+- **USER** is serving it on a normal plate rather than the factory's master tray.
+
+</En>
+<Ur>
+
+**Meal kit ka recipe card** socheyn.
+
+- **FROM** bazaar se li gayi bunyad jis se shuru karte, jaise naam aur size wala tayyar aata.
+- **COPY** apne ajza dabbe me daalta; **RUN** factory me kiya gaya qadam, jaise crust bake karna.
+- **.dockerignore** un cheezon ki list jo kabhi dabbe me na jayein: dukaan ke cash box ki chabiyan (`.env`), kal ka bacha khana (`notes.db`).
+- **ENV** dabbe par label ("200 degree par garam karein"), customer ke kholne par bhi maujood; **ARG** sirf factory workers ke liye note.
+- **CMD** "kaise pesh karein": default hidayat, jo customer badal sakta. **ENTRYPOINT** khud appliance hai, aur customer sirf settings chunta.
+- **USER** use factory ki master tray ke bajaye aam plate par pesh karna.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Dockerfile** | Build instructions for an image | Dockerfile |
+| **Build context** | Files sent to the builder | the project folder |
+| **.dockerignore** | Files excluded from the context | .env, .git |
+| **Exec form** | Instruction as a JSON array | `CMD ["python", "app.py"]` |
+| **Shell form** | Instruction as a plain string, run by sh | `CMD python app.py` |
+| **PID 1** | First process in the container | python app.py |
+| **SIGTERM** | Polite stop signal from docker stop | graceful shutdown |
+| **Grace period** | Time before Docker sends SIGKILL | 10 s default |
+| **Build argument** | ARG value set at build time | --build-arg APP_VERSION=1.2.0 |
+| **Non-root user** | Unprivileged account in the container | appuser, uid 10001 |
+| **Health check** | Command that tests the app | GET /health |
+| **hadolint** | Dockerfile linter | flags :latest |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Dockerfile** | Image ki build hidayaat | Dockerfile |
+| **Build context** | Builder ko bheji files | project folder |
+| **.dockerignore** | Context se nikali files | .env, .git |
+| **Exec form** | JSON array ki shakal me hidayat | `CMD ["python", "app.py"]` |
+| **Shell form** | Saada string, sh chalata | `CMD python app.py` |
+| **PID 1** | Container ka pehla process | python app.py |
+| **SIGTERM** | docker stop ka narm stop signal | graceful shutdown |
+| **Grace period** | SIGKILL se pehle ka waqt | default 10 s |
+| **Build argument** | Build ke waqt set ARG value | --build-arg APP_VERSION=1.2.0 |
+| **Non-root user** | Container me be-ikhtiyar account | appuser, uid 10001 |
+| **Health check** | App test karne wali command | GET /health |
+| **hadolint** | Dockerfile linter | :latest pakarta |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="A Dockerfile for a small API">
+
+<Tr>
+<En>
+The project has a standard-library Python API with a `/health` endpoint, plus a `.env` file with a test key and a local `notes.db` that must not end up in the image. The Dockerfile pins the base, sets environment variables, creates a non-root user, copies the code owned by that user, documents the port, defines a health check and starts the app in exec form. The container runs with port 8080 on the host mapped to 8000 inside.
+</En>
+<Ur>
+Project me `/health` endpoint wali standard-library Python API hai, plus test key wali `.env` file aur local `notes.db` jo image me nahi jani chahiye. Dockerfile base pin karti, environment variables set karti, non-root user banati, us user ki milkiyat me code copy karti, port document karti, health check bayan karti aur app exec form me shuru karti. Container host ke port 8080 ko andar 8000 se map kar ke chalta.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p notes-api && cd notes-api
+cat > app.py <<'PY'
+# A tiny JSON API using only the standard library
+import json, os, signal, sys
+from http.server import HTTPServer, BaseHTTPRequestHandler
+NOTES = [{"id": 1, "text": "ship the Dockerfile"}]
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = {"status": "ok"} if self.path == "/health" else {"notes": NOTES, "env": os.environ.get("APP_ENV")}
+        data = json.dumps(body).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(data)
+    def log_message(self, *args): pass
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # stop cleanly when Docker asks
+port = int(os.environ.get("PORT", "8000"))
+print(f"listening on {port}", flush=True)
+HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+PY
+printf 'API_KEY=acme_test_local_only\n' > .env
+printf 'local data\n' > notes.db
+cat > .dockerignore <<'IGN'
+.env
+*.db
+.git
+__pycache__/
+IGN
+
+cat > Dockerfile <<'DF'
+FROM python:3.13-slim
+
+LABEL org.opencontainers.image.title="notes-api"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8000
+WORKDIR /app
+
+RUN useradd --create-home --uid 10001 appuser
+COPY --chown=appuser:appuser app.py .
+
+USER appuser
+EXPOSE 8000
+HEALTHCHECK --interval=2s --timeout=2s --start-period=1s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+CMD ["python", "app.py"]
+DF
+
+docker build -q -t notes-api:1.0 . >/dev/null && echo "built notes-api:1.0"
+docker rm -f notes >/dev/null 2>&1
+docker run -d --name notes -p 8080:8000 -e APP_ENV=staging notes-api:1.0 >/dev/null
+until [ "$(docker inspect notes --format '{{.State.Health.Status}}')" = healthy ]; do sleep 1; done
+echo "health: $(docker inspect notes --format '{{.State.Health.Status}}')"
+echo "GET /notes -> $(curl -s localhost:8080/notes)"
+echo "runs as: $(docker exec notes id -un) (uid $(docker exec notes id -u))"
+echo "files in /app: $(docker exec notes ls -A /app | paste -sd' ')"
+echo "logs: $(docker logs notes)"
+docker stop notes >/dev/null && echo "stopped, exit code $(docker inspect notes --format '{{.State.ExitCode}}')"
+docker rm notes >/dev/null
+```
+
+```text output
+built notes-api:1.0
+health: healthy
+GET /notes -> {"notes": [{"id": 1, "text": "ship the Dockerfile"}], "env": "staging"}
+runs as: appuser (uid 10001)
+files in /app: app.py
+logs: listening on 8000
+stopped, exit code 0
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The container became **healthy**: Docker ran the `HEALTHCHECK` command every 2 seconds, and it succeeded. Orchestrators and `docker ps` use this to tell a working app from a process that is merely running.
+- The API answered on the host's port 8080 and read `APP_ENV=staging` from `docker run -e`. Configuration came from the environment, not the image.
+- The app runs as **appuser (uid 10001)**, not root. If someone exploited the app, they'd have a normal user's rights inside the container.
+- `/app` contains only `app.py`. The `.env` file with the key and the local `notes.db` were **never sent to the builder**, thanks to `.dockerignore`. Without it, `COPY . .` would have baked the secret into a layer.
+- `PYTHONUNBUFFERED=1` made the "listening" line appear in `docker logs` immediately. On `docker stop`, the app handled SIGTERM and exited with **code 0**.
+
+</En>
+<Ur>
+
+- Container **healthy** hua: Docker ne har 2 second `HEALTHCHECK` command chalayi, aur woh kamyab hui. Orchestrators aur `docker ps` ise kaam karti app ko sirf chalte process se alag karne ke liye istemal karte.
+- API ne host ke port 8080 par jawab diya aur `docker run -e` se `APP_ENV=staging` parha. Configuration environment se aayi, image se nahi.
+- App **appuser (uid 10001)** ki tarah chalti, root nahi. Agar koi app ka faida uthaye, use container ke andar aam user ke huqooq milte.
+- `/app` me sirf `app.py` hai. Key wali `.env` file aur local `notes.db` `.dockerignore` ki badolat **builder ko kabhi bheje hi nahi gaye**. Is ke baghair `COPY . .` secret ko layer me pakka kar deta.
+- `PYTHONUNBUFFERED=1` ne "listening" line foran `docker logs` me dikhayi. `docker stop` par app ne SIGTERM sambhala aur **code 0** ke saath band hui.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Exec form, ENTRYPOINT, CMD and ARG">
+
+<Tr>
+<En>
+First, the same image is rebuilt with a **shell-form** `CMD python app.py`, and both versions are stopped with a 3 second grace period. Then a small command-line tool uses `ENTRYPOINT` for the program, `CMD` for default arguments, and an `ARG` that becomes an `ENV` so the version chosen at build time is visible at runtime.
+</En>
+<Ur>
+Pehle wohi image **shell-form** `CMD python app.py` ke saath dobara banti, aur dono versions 3 second ke grace period se roke jate. Phir chhota command-line tool program ke liye `ENTRYPOINT`, default arguments ke liye `CMD`, aur `ARG` istemal karta jo `ENV` banta taa ke build ke waqt chuni version runtime par nazar aaye.
+</Ur>
+</Tr>
+
+```bash
+cd notes-api
+stop_test() {   # $1 = image: start it, ask Docker to stop with a 3 second grace period
+  docker run -d --name stoptest $1 >/dev/null
+  until docker logs stoptest 2>&1 | grep -q listening; do sleep 0.2; done
+  pid1=$(docker exec stoptest cat /proc/1/cmdline | tr '\0' ' ')
+  start=$(date +%s%N)
+  docker stop -t 3 stoptest >/dev/null
+  ms=$(( ($(date +%s%N) - start) / 1000000 ))
+  [ $ms -lt 1500 ] && took="under 1.5 s" || took="the full 3 s grace period"
+  echo "$1: PID 1 is '${pid1% }', stop took $took, exit code $(docker inspect stoptest --format '{{.State.ExitCode}}')"
+  docker rm stoptest >/dev/null
+}
+printf 'FROM notes-api:1.0\nCMD python app.py\n' > Dockerfile.shell
+docker build -q -t notes-api:shell-form -f Dockerfile.shell . >/dev/null
+stop_test notes-api:1.0
+stop_test notes-api:shell-form
+
+echo "--- ENTRYPOINT, CMD and ARG"
+cat > greet.py <<'PY'
+import argparse, os
+p = argparse.ArgumentParser()
+p.add_argument("--name", default="nobody")
+p.add_argument("--shout", action="store_true")
+a = p.parse_args()
+msg = f"hello {a.name} from greet {os.environ['APP_VERSION']}"
+print(msg.upper() if a.shout else msg)
+PY
+cat > Dockerfile.greet <<'DF'
+FROM python:3.13-slim
+ARG APP_VERSION=dev
+ENV APP_VERSION=$APP_VERSION
+WORKDIR /app
+COPY greet.py .
+USER nobody
+ENTRYPOINT ["python", "greet.py"]
+CMD ["--name", "world"]
+DF
+docker build -q -t greet:1.2.0 --build-arg APP_VERSION=1.2.0 -f Dockerfile.greet . >/dev/null
+docker build -q -t greet:dev -f Dockerfile.greet . >/dev/null
+echo "docker run greet:1.2.0                    -> $(docker run --rm greet:1.2.0)"
+echo "docker run greet:1.2.0 --name Jane --shout -> $(docker run --rm greet:1.2.0 --name Jane --shout)"
+echo "docker run greet:dev                      -> $(docker run --rm greet:dev)"
+echo "--entrypoint override                     -> $(docker run --rm --entrypoint python greet:1.2.0 -c 'print("a debug command instead of the app")')"
+```
+
+```text output
+notes-api:1.0: PID 1 is 'python app.py', stop took under 1.5 s, exit code 0
+notes-api:shell-form: PID 1 is '/bin/sh -c python app.py', stop took the full 3 s grace period, exit code 137
+--- ENTRYPOINT, CMD and ARG
+docker run greet:1.2.0                    -> hello world from greet 1.2.0
+docker run greet:1.2.0 --name Jane --shout -> HELLO JANE FROM GREET 1.2.0
+docker run greet:dev                      -> hello world from greet dev
+--entrypoint override                     -> a debug command instead of the app
+```
+
+<Happened>
+<Tr>
+<En>
+
+- With the exec form, **PID 1 is `python app.py`**. `docker stop` sent SIGTERM, the app exited at once with code 0.
+- With the shell form, **PID 1 is `/bin/sh -c python app.py`**. The shell doesn't pass SIGTERM on to Python, so nothing happened until the grace period ran out and Docker sent SIGKILL: exit code **137**. Every deploy and scale-down would wait for the timeout and cut off requests mid-flight.
+- `ENTRYPOINT ["python", "greet.py"]` fixed the program; `CMD ["--name", "world"]` supplied defaults. Arguments after the image name (`--name Jane --shout`) **replaced CMD** but kept the entrypoint.
+- `--build-arg APP_VERSION=1.2.0` set the version at build time; without it the default `dev` was used. Because the Dockerfile copies the ARG into an ENV, the value is available when the container runs. A plain ARG would have disappeared after the build.
+- `--entrypoint` replaces the entrypoint for one run, which is handy for debugging an image.
+
+</En>
+<Ur>
+
+- Exec form ke saath **PID 1 `python app.py`** hai. `docker stop` ne SIGTERM bheja, app foran code 0 ke saath band hui.
+- Shell form ke saath **PID 1 `/bin/sh -c python app.py`** hai. Shell SIGTERM Python ko aage nahi deta, to grace period khatam hone tak kuch na hua aur Docker ne SIGKILL bheja: exit code **137**. Har deploy aur scale-down timeout ka intezar karta aur requests beech me kaat deta.
+- `ENTRYPOINT ["python", "greet.py"]` ne program muqarrar kiya; `CMD ["--name", "world"]` ne defaults diye. Image naam ke baad arguments (`--name Jane --shout`) ne **CMD ki jagah li** lekin entrypoint rakha.
+- `--build-arg APP_VERSION=1.2.0` ne build ke waqt version set ki; is ke baghair default `dev` istemal hua. Kyunke Dockerfile ARG ko ENV me copy karti, value container chalne par dastyab hai. Saada ARG build ke baad ghayab ho jata.
+- `--entrypoint` ek run ke liye entrypoint badalta, jo image debug karne me kaam aata.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Typical first Dockerfile">
+
+```text
+FROM node:latest
+COPY . .
+RUN npm install
+ENV DB_PASSWORD=hunter2
+CMD npm start
+```
+
+</Bad>
+<Good title="Pinned, cached, non-root, exec form">
+
+```text
+FROM node:24-alpine
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY . .
+USER node
+CMD ["node", "server.js"]        # DB_PASSWORD comes from the runtime environment
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Package cache left in the image">
+
+```text
+RUN apt-get update
+RUN apt-get install -y curl
+```
+
+</Bad>
+<Good title="One layer, no recommends, cleaned up">
+
+```text
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/*
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **No `.dockerignore`**, so `.git`, `node_modules` and `.env` are sent to the builder and may be copied in.
+- **Thinking EXPOSE publishes a port**; you still need `-p` or a Kubernetes Service.
+- **Using `ADD` for local files**; it can unpack archives and fetch URLs unexpectedly.
+- **Installing debugging tools into production images** "just in case".
+- **Relying on `latest` base images**, so rebuilding the same Dockerfile gives a different image.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **`.dockerignore` nahi**, to `.git`, `node_modules` aur `.env` builder ko bheje jate aur andar copy ho sakte.
+- **Ye samajhna ke EXPOSE port publish karta**; phir bhi `-p` ya Kubernetes Service chahiye.
+- **Local files ke liye `ADD`**; ye archives khol aur URLs la sakta jab umeed na ho.
+- **Production images me debugging tools** "shayad kaam aayein" ke liye install karna.
+- **`latest` base images par bharosa**, to wohi Dockerfile dobara build karne se mukhtalif image.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="A tiny Dockerfile linter">
+
+<Tr>
+<En>
+Check a Dockerfile for six common problems: an unpinned or `latest` base image, a secret in `ENV`, `ADD` for local files, `apt-get install` without cleanup, shell-form `CMD`, and no `USER`.
+</En>
+<Ur>
+Dockerfile me chhe aam masail check karein: bina pin ya `latest` base image, `ENV` me secret, local files ke liye `ADD`, safai ke baghair `apt-get install`, shell-form `CMD`, aur `USER` nahi.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# A tiny Dockerfile linter with a few rules in the spirit of hadolint
+import re
+dockerfile = """FROM node:latest
+ENV DB_PASSWORD=hunter2
+ADD . /app
+RUN apt-get update && apt-get install -y curl
+RUN npm install
+CMD npm start
+"""
+lines = dockerfile.strip().splitlines()
+problems = []
+for n, line in enumerate(lines, 1):
+    if re.match(r"FROM \S+:latest|FROM [^:@\s]+$", line):
+        problems.append((n, "pin the base image to a version (and ideally a digest)"))
+    if re.match(r"ENV \S*(PASSWORD|SECRET|TOKEN|KEY)\S*=", line, re.I):
+        problems.append((n, "secret in ENV is stored in the image; pass it at runtime"))
+    if line.startswith("ADD ") and "http" not in line and ".tar" not in line:
+        problems.append((n, "use COPY for local files; ADD has extra magic"))
+    if "apt-get install" in line and "rm -rf /var/lib/apt/lists" not in line:
+        problems.append((n, "clean apt lists in the same RUN and use --no-install-recommends"))
+    if re.match(r"(CMD|ENTRYPOINT) [^\[]", line):
+        problems.append((n, "use exec form [\"...\"] so the app gets signals as PID 1"))
+if not any(l.startswith("USER ") for l in lines):
+    problems.append((len(lines), "no USER: the container runs as root"))
+for n, msg in problems:
+    print(f"line {n}: {msg}")
+print(f"{len(problems)} problems")
+
+# line 1: pin the base image to a version (and ideally a digest)
+# line 2: secret in ENV is stored in the image; pass it at runtime
+# line 3: use COPY for local files; ADD has extra magic
+# line 4: clean apt lists in the same RUN and use --no-install-recommends
+# line 6: use exec form ["..."] so the app gets signals as PID 1
+# line 6: no USER: the container runs as root
+# 6 problems
+```
+
+Real projects use **hadolint**, which checks these and many more rules and runs easily in CI (`hadolint Dockerfile`). A secret that ever reached a Dockerfile should be treated as leaked and rotated.
+
+</En>
+<Ur>
+
+```text
+# A tiny Dockerfile linter with a few rules in the spirit of hadolint
+import re
+dockerfile = """FROM node:latest
+ENV DB_PASSWORD=hunter2
+ADD . /app
+RUN apt-get update && apt-get install -y curl
+RUN npm install
+CMD npm start
+"""
+lines = dockerfile.strip().splitlines()
+problems = []
+for n, line in enumerate(lines, 1):
+    if re.match(r"FROM \S+:latest|FROM [^:@\s]+$", line):
+        problems.append((n, "pin the base image to a version (and ideally a digest)"))
+    if re.match(r"ENV \S*(PASSWORD|SECRET|TOKEN|KEY)\S*=", line, re.I):
+        problems.append((n, "secret in ENV is stored in the image; pass it at runtime"))
+    if line.startswith("ADD ") and "http" not in line and ".tar" not in line:
+        problems.append((n, "use COPY for local files; ADD has extra magic"))
+    if "apt-get install" in line and "rm -rf /var/lib/apt/lists" not in line:
+        problems.append((n, "clean apt lists in the same RUN and use --no-install-recommends"))
+    if re.match(r"(CMD|ENTRYPOINT) [^\[]", line):
+        problems.append((n, "use exec form [\"...\"] so the app gets signals as PID 1"))
+if not any(l.startswith("USER ") for l in lines):
+    problems.append((len(lines), "no USER: the container runs as root"))
+for n, msg in problems:
+    print(f"line {n}: {msg}")
+print(f"{len(problems)} problems")
+
+# line 1: pin the base image to a version (and ideally a digest)
+# line 2: secret in ENV is stored in the image; pass it at runtime
+# line 3: use COPY for local files; ADD has extra magic
+# line 4: clean apt lists in the same RUN and use --no-install-recommends
+# line 6: use exec form ["..."] so the app gets signals as PID 1
+# line 6: no USER: the container runs as root
+# 6 problems
+```
+
+Asal projects **hadolint** istemal karte, jo ye aur bohat se qawaid check karta aur CI me aasaani se chalta (`hadolint Dockerfile`). Jo secret kabhi Dockerfile tak pohancha use leak samajh kar badal dena chahiye.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="What does .dockerignore save?">
+
+<Tr>
+<En>
+Given a project's files and sizes, apply `.dockerignore` patterns and compare the build context size with and without them. Check that `.env` stays out.
+</En>
+<Ur>
+Project ki files aur sizes ke saath `.dockerignore` patterns lagayen aur un ke saath aur baghair build context ka size milayen. Check karein ke `.env` bahar rahe.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# How much does .dockerignore shrink the build context?
+from fnmatch import fnmatch
+files = {  # path: size in MB
+    "app/main.py": 0.02, "app/routes.py": 0.03, "requirements.txt": 0.001, "Dockerfile": 0.001,
+    ".git/objects/pack/pack-1.pack": 180, "node_modules/react/index.js": 0.5, "node_modules/.cache/big": 320,
+    ".env": 0.001, "data/dump.sql": 950, "tests/test_routes.py": 0.01, "README.md": 0.01,
+}
+ignore = [".git", ".git/*", "node_modules", "node_modules/*", ".env", "data/*", "*.md"]
+
+def ignored(path):
+    return any(fnmatch(path, p) or path.startswith(p.rstrip("/*") + "/") for p in ignore)
+
+kept = {p: s for p, s in files.items() if not ignored(p)}
+print(f"without .dockerignore: {sum(files.values()):8.1f} MB, {len(files)} files")
+print(f"with .dockerignore:    {sum(kept.values()):8.3f} MB, {len(kept)} files: {', '.join(sorted(kept))}")
+print(".env sent to the builder?", ".env" in kept)
+
+# without .dockerignore:   1450.6 MB, 11 files
+# with .dockerignore:       0.062 MB, 5 files: Dockerfile, app/main.py, app/routes.py, requirements.txt, tests/test_routes.py
+# .env sent to the builder? False
+```
+
+Without the file, every build uploads about 1.4 GB, mostly a database dump and Git history, before the first instruction runs. With it, the context is a few kilobytes and the secrets file never leaves your machine.
+
+</En>
+<Ur>
+
+```text
+# How much does .dockerignore shrink the build context?
+from fnmatch import fnmatch
+files = {  # path: size in MB
+    "app/main.py": 0.02, "app/routes.py": 0.03, "requirements.txt": 0.001, "Dockerfile": 0.001,
+    ".git/objects/pack/pack-1.pack": 180, "node_modules/react/index.js": 0.5, "node_modules/.cache/big": 320,
+    ".env": 0.001, "data/dump.sql": 950, "tests/test_routes.py": 0.01, "README.md": 0.01,
+}
+ignore = [".git", ".git/*", "node_modules", "node_modules/*", ".env", "data/*", "*.md"]
+
+def ignored(path):
+    return any(fnmatch(path, p) or path.startswith(p.rstrip("/*") + "/") for p in ignore)
+
+kept = {p: s for p, s in files.items() if not ignored(p)}
+print(f"without .dockerignore: {sum(files.values()):8.1f} MB, {len(files)} files")
+print(f"with .dockerignore:    {sum(kept.values()):8.3f} MB, {len(kept)} files: {', '.join(sorted(kept))}")
+print(".env sent to the builder?", ".env" in kept)
+
+# without .dockerignore:   1450.6 MB, 11 files
+# with .dockerignore:       0.062 MB, 5 files: Dockerfile, app/main.py, app/routes.py, requirements.txt, tests/test_routes.py
+# .env sent to the builder? False
+```
+
+File ke baghair har build pehli hidayat chalne se pehle taqreeban 1.4 GB upload karta, zyada tar database dump aur Git history. Is ke saath context chand kilobytes ka, aur secrets file kabhi aap ki machine se bahar nahi jati.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What does EXPOSE 8000 do?">
+<Option>Publishes port 8000 to the host</Option>
+<Option correct>Documents that the app listens on 8000</Option>
+<Option>Opens the firewall</Option>
+<Explanation>Publishing needs docker run -p.</Explanation>
+</Question>
+<Question q="Why use the exec form for CMD?">
+<Option>It builds faster</Option>
+<Option correct>The app becomes PID 1 and receives stop signals</Option>
+<Option>It makes the image smaller</Option>
+<Explanation>Shell form puts sh in front of the app.</Explanation>
+</Question>
+<Question q="What happens to arguments after the image name in docker run?">
+<Option>They replace ENTRYPOINT</Option>
+<Option correct>They replace CMD</Option>
+<Option>They are ignored</Option>
+<Explanation>Use --entrypoint to replace the entrypoint.</Explanation>
+</Question>
+<Question q="How is ARG different from ENV?">
+<Option>No difference</Option>
+<Option correct>ARG exists only during the build; ENV stays in the image</Option>
+<Option>ENV is only for secrets</Option>
+<Explanation>Copy an ARG into ENV to keep it.</Explanation>
+</Question>
+<Question q="What keeps a .env file out of the image?">
+<Option>USER</Option>
+<Option correct>Listing it in .dockerignore</Option>
+<Option>HEALTHCHECK</Option>
+<Explanation>It is never sent to the builder.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Pin the base, order steps from rarely to often changing, and keep a .dockerignore.
+- COPY over ADD; combine install and cleanup in one RUN.
+- Run as a non-root USER and add a HEALTHCHECK.
+- Use exec form for CMD and ENTRYPOINT so the app gets signals as PID 1.
+- ENTRYPOINT is the program, CMD the default arguments; ARG is build-time, ENV runtime; no secrets anywhere.
+
+</En>
+<Ur>
+
+- Base pin karein, qadam kam se zyada badalne ki tarteeb me, aur .dockerignore rakhein.
+- ADD ke bajaye COPY; install aur safai ek RUN me.
+- Non-root USER ki tarah chalayen aur HEALTHCHECK jorein.
+- CMD aur ENTRYPOINT ke liye exec form taa ke app PID 1 ki tarah signals paye.
+- ENTRYPOINT program, CMD default arguments; ARG build-time, ENV runtime; secrets kahin nahi.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about Dockerfiles">
+
+**Init processes.** If your app can't handle signals or spawns child processes, `docker run --init` or `tini` as the entrypoint forwards signals and reaps zombie processes.
+
+**Build secrets.** `RUN --mount=type=secret,id=npmrc` makes a secret available to one step without storing it in any layer.
+
+**Cache mounts.** `RUN --mount=type=cache,target=/root/.cache/pip pip install ...` keeps the package manager cache between builds without putting it in the image.
+
+**STOPSIGNAL.** Changes the signal `docker stop` sends, for apps that expect something other than SIGTERM.
+
+**Heredocs.** Newer Dockerfile syntax allows multi-line `RUN <<EOF` scripts for readability.
+
+**Multi-stage builds.** Build in one stage with compilers and tools, copy only the result into a small final image; covered next.
+
+</DeepDive>
+
+<DeepDive title="Real world: the 30-second deploys">
+
+A team noticed that every rolling deploy of their API took about half a minute per instance, and users saw a burst of failed requests each time.
+
+Their Dockerfile ended with `CMD npm start`. The shell ignored SIGTERM, and npm didn't forward it either, so each container ran until Kubernetes killed it after its 30-second grace period, dropping in-flight requests.
+
+What they changed:
+
+1. `CMD ["node", "server.js"]` in exec form, so Node is PID 1.
+2. The app now handles SIGTERM: stops accepting new requests and finishes the current ones.
+3. A readiness probe and hadolint in CI keep both problems from coming back.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Non-root by default**: set `USER`, and use a fixed numeric uid that platforms can verify.
+- **No secrets in the Dockerfile or context**: use `.dockerignore`, build secrets and runtime secrets.
+- **Pin base images** and rebuild regularly to pick up security patches.
+- **Minimal images** have fewer packages to exploit; avoid shells and tools you don't need in production.
+- **Lint and scan**: hadolint for the Dockerfile, an image scanner for the result.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is the difference between CMD and ENTRYPOINT?">
+ENTRYPOINT sets the executable that always runs; CMD provides default arguments or a default command. Arguments given to docker run replace CMD, while --entrypoint replaces ENTRYPOINT.
+</QA>
+
+<QA q="Why does the shell form of CMD cause slow shutdowns?">
+It runs the command through /bin/sh -c, making the shell PID 1. The shell doesn't forward SIGTERM to the app, so Docker waits for the grace period and then kills it with SIGKILL.
+</QA>
+
+<QA q="What is the build context and why does .dockerignore matter?">
+The build context is the set of files sent to the builder. .dockerignore excludes files like .git, dependencies and secrets, making builds faster and preventing sensitive files from entering images.
+</QA>
+
+<QA q="How do ARG and ENV differ?">
+ARG values exist only during the build and can be set with --build-arg. ENV values are stored in the image and present in running containers.
+</QA>
+
+<QA q="How would you make a Dockerfile more secure?">
+Pin and minimise the base image, run as a non-root user, keep secrets out with .dockerignore and build secrets, avoid unnecessary packages, add a health check, and lint and scan in CI.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Dockerfile">Image build instructions.</Term>
+  <Term name="Build context">Files sent to the builder.</Term>
+  <Term name=".dockerignore">Context exclusion list.</Term>
+  <Term name="FROM">Base image.</Term>
+  <Term name="WORKDIR">Working directory.</Term>
+  <Term name="COPY">Add files from context.</Term>
+  <Term name="RUN">Build-time command.</Term>
+  <Term name="ENV">Persistent variable.</Term>
+  <Term name="ARG">Build-time variable.</Term>
+  <Term name="USER">Runtime user.</Term>
+  <Term name="EXPOSE">Documented port.</Term>
+  <Term name="HEALTHCHECK">App health command.</Term>
+  <Term name="CMD">Default command or arguments.</Term>
+  <Term name="ENTRYPOINT">Fixed executable.</Term>
+  <Term name="Exec form">JSON array instruction form.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Add `--init` to the shell-form run and see whether it stops faster.
+2. Make the health check fail by changing the path and watch the status become unhealthy.
+3. Run hadolint on one of your own Dockerfiles.
+4. Add a `requirements.txt` step before `COPY app.py` and confirm it stays cached.
+5. Use `docker run --read-only` with the notes API and see what still works.
+
+</DeepDive>
+
+Next: **Multi-Stage Builds**: building with all the tools, shipping only the result.
