@@ -1,0 +1,748 @@
+---
+title: "Volumes and Persistent Data"
+summary: "Containers are meant to be disposable: you replace them on every deploy, and anything written inside a container disappears with it. Databases, uploads and other data that must survive therefore live outside the container, in storage that Docker mounts into it. Learn from zero the three kinds of mounts: named volumes managed by Docker (the right home for database data), bind mounts that map a host folder into the container (great for development and config files), and tmpfs mounts that live only in memory (for temporary and sensitive data). See how to create, inspect, back up and restore volumes, why file ownership and user IDs cause permission errors with bind mounts, how read-only mounts and a read-only root filesystem harden containers, and what changes in production with Kubernetes persistent volumes and managed databases. Then write notes from two containers with and without a volume, read them from a new container, and back the volume up to a tar file and restore it. Next serve a host folder through a bind mount and edit it live, hit a permission error caused by user IDs, and see read-only mounts and tmpfs in action. Includes choosing the right storage for different data and planning backup retention. Verified with Docker Engine 29.10, alpine:3.20 and python:3.13-slim."
+level: beginner
+minutes: 25
+prerequisites: ["Multi-Stage Builds"]
+tags: ["devops", "docker", "volumes", "storage", "backups"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Each container gets a thin **writable layer** on top of its image. Anything written there is lost when the container is removed, and a new container starts again from the image. That is exactly what you want for code (always fresh, always identical), and exactly wrong for **data**: a database, uploaded files, a queue's state. To keep data, you **mount** storage into the container at a path. Docker offers three kinds. A **named volume** (`-v notes-data:/data`) is storage Docker creates and manages, stored under Docker's own directory on the host; it outlives any container, can be shared between containers and is the recommended home for database data. A **bind mount** (`-v /home/me/site:/srv`) maps an existing host folder or file into the container; changes on either side are visible immediately, which is ideal for development and for injecting config files, but it depends on the host's folder layout and **file ownership**: the container's user IDs are the host's user IDs, so permission errors are common. A **tmpfs mount** (`--tmpfs /scratch`) lives only in memory and vanishes when the container stops, good for caches and secrets that should never touch disk. Add `:ro` to make a mount read-only, and `--read-only` to make the container's own filesystem read-only. Because volumes hold the data you can't recreate, they need **backups**: a common pattern is a short-lived container that mounts the volume and writes a tar archive. In production, databases often move to managed services or to orchestrator-managed storage such as Kubernetes **PersistentVolumes**.
+</En>
+<Ur>
+Har container ko us ki image ke upar ek patli **writable layer** milti. Wahan likha kuch bhi container hatane par kho jata, aur naya container image se dobara shuru hota. Code ke liye bilkul yahi chahiye (hamesha taaza, hamesha yaksaan), aur **data** ke liye bilkul ghalat: database, upload ki gayi files, queue ki halat. Data rakhne ke liye aap storage container me kisi path par **mount** karte. Docker teen qisme deta. **Named volume** (`-v notes-data:/data`) woh storage hai jo Docker banata aur sambhalta, host par Docker ki apni directory me; ye har container se zyada jeeta, containers me share ho sakta aur database data ka tajweez kardah ghar hai. **Bind mount** (`-v /home/me/site:/srv`) host ka maujooda folder ya file container me map karta; dono taraf tabdeeliyan foran nazar aati, jo development aur config files dalne ke liye behtareen, lekin ye host ke folder dhanche aur **file ki milkiyat** par munhasir: container ke user IDs host ke user IDs hain, to permission errors aam hain. **tmpfs mount** (`--tmpfs /scratch`) sirf memory me rehta aur container rukne par ghayab, caches aur aise secrets ke liye achha jo kabhi disk na chhooyen. Mount ko read-only banane ke liye `:ro` jorein, aur container ke apne filesystem ko read-only karne ke liye `--read-only`. Kyunke volumes woh data rakhte jo dobara nahi ban sakta, inhe **backups** chahiye: aam pattern ek kam umar container hai jo volume mount kar ke tar archive likhta. Production me databases aksar managed services ya orchestrator ki managed storage jaise Kubernetes **PersistentVolumes** par chale jate.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Type | Syntax | Lives | Best for |
+| --- | --- | --- | --- |
+| **Writable layer** | (default) | until the container is removed | nothing important |
+| **Named volume** | `-v name:/path` | until you delete the volume | databases, uploads |
+| **Bind mount** | `-v /host/path:/path` | on the host folder | dev code, config files |
+| **tmpfs** | `--tmpfs /path` | in memory until the container stops | caches, secrets |
+| **Read-only** | `-v name:/path:ro`, `--read-only` | – | config, hardening |
+
+</En>
+<Ur>
+
+| Qism | Syntax | Kab tak | Kis ke liye behtar |
+| --- | --- | --- | --- |
+| **Writable layer** | (default) | container hatne tak | koi aham cheez nahi |
+| **Named volume** | `-v name:/path` | volume delete karne tak | databases, uploads |
+| **Bind mount** | `-v /host/path:/path` | host folder par | dev code, config files |
+| **tmpfs** | `--tmpfs /path` | container rukne tak memory me | caches, secrets |
+| **Read-only** | `-v name:/path:ro`, `--read-only` | – | config, hardening |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Containers can be replaced freely while the data stays.
+- Data is separated from code, so upgrades don't touch it.
+- Read-only and tmpfs mounts reduce what an attacker can change or find.
+
+</En>
+<Ur>
+
+- Containers aazadi se badle ja sakte jabke data rehta.
+- Data code se alag, to upgrades use nahi chhoote.
+- Read-only aur tmpfs mounts kam karte ke hamla karne wala kya badal ya dhoond sakta.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Situation | Choice |
+| --- | --- |
+| PostgreSQL in Docker Compose | named volume |
+| live-reloading code while developing | bind mount |
+| nginx config file during development | read-only bind mount |
+| decrypted keys or session cache | tmpfs |
+| production database at scale | managed database or Kubernetes PersistentVolume |
+| sharing files between two containers | the same named volume in both |
+
+</En>
+<Ur>
+
+| Soorat e haal | Intikhab |
+| --- | --- |
+| Docker Compose me PostgreSQL | named volume |
+| development me live reload code | bind mount |
+| development me nginx config file | read-only bind mount |
+| decrypt shuda keys ya session cache | tmpfs |
+| bare paimane par production database | managed database ya Kubernetes PersistentVolume |
+| do containers me files share | dono me wohi named volume |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+docker volume create pgdata
+docker run -d -v pgdata:/var/lib/postgresql/data postgres:17-alpine
+docker volume ls / docker volume inspect pgdata
+backup:  docker run --rm -v pgdata:/data:ro -v "$PWD":/backup alpine tar -czf /backup/pg.tgz -C /data .
+restore: docker run --rm -v pgdata:/data -v "$PWD":/backup:ro alpine tar -xzf /backup/pg.tgz -C /data
+dev:     docker run -v "$PWD/src":/app/src ...      hardening: --read-only --tmpfs /tmp
+```
+
+</En>
+<Ur>
+
+```text
+docker volume create pgdata
+docker run -d -v pgdata:/var/lib/postgresql/data postgres:17-alpine
+docker volume ls / docker volume inspect pgdata
+backup:  docker run --rm -v pgdata:/data:ro -v "$PWD":/backup alpine tar -czf /backup/pg.tgz -C /data .
+restore: docker run --rm -v pgdata:/data -v "$PWD":/backup:ro alpine tar -xzf /backup/pg.tgz -C /data
+dev:     docker run -v "$PWD/src":/app/src ...      hardening: --read-only --tmpfs /tmp
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **hotel rooms and a storage locker**.
+
+- A **container** is a hotel room: you check in, use it, check out, and housekeeping resets it for the next guest. Anything you leave behind is gone (**writable layer**).
+- A **named volume** is a **storage locker** the hotel manages for you. Whichever room you stay in next, you can bring your locker's contents with you.
+- A **bind mount** is bringing **your own suitcase from home**: you know exactly where it is and can change things in it anytime, but it only works if the suitcase is actually there, and the hotel staff may not have the key (**permissions**).
+- A **tmpfs** is the **whiteboard in the room**: handy for notes, wiped when you leave, and never filed anywhere.
+- **Backups** are photocopies of the locker's contents kept somewhere else, in case the locker itself is lost.
+
+</En>
+<Ur>
+
+**Hotel ke kamre aur storage locker** socheyn.
+
+- **Container** hotel ka kamra hai: check in, istemal, check out, aur safai wale agle mehman ke liye reset kar dete. Jo chhor jayen woh gaya (**writable layer**).
+- **Named volume** hotel ka sambhala hua **storage locker** hai. Agle jis kamre me bhi thehrein, locker ka saman saath la sakte.
+- **Bind mount** **ghar se apna suitcase** laana hai: aap ko bilkul pata woh kahan hai aur kabhi bhi badal sakte, lekin sirf tab chalta jab suitcase waqai wahan ho, aur hotel staff ke paas shayad chabi na ho (**permissions**).
+- **tmpfs** **kamre ka whiteboard** hai: notes ke liye aasaan, jaate waqt mit jata, aur kahin file nahi hota.
+- **Backups** locker ke saman ki photocopies hain jo kahin aur rakhi, agar khud locker kho jaye.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Volume** | Docker-managed storage | notes-data |
+| **Named volume** | Volume with a chosen name | `-v pgdata:/var/lib/postgresql/data` |
+| **Anonymous volume** | Volume with a random name | created by VOLUME in a Dockerfile |
+| **Bind mount** | Host path mapped into a container | `-v "$PWD/site":/srv` |
+| **tmpfs mount** | In-memory filesystem | `--tmpfs /scratch` |
+| **Mount point** | Path where storage appears | /data |
+| **Volume driver** | Plugin that provides storage | local, NFS, cloud |
+| **Read-only mount** | Container can read but not write | `:ro` |
+| **Read-only root filesystem** | Container can't write its own files | `--read-only` |
+| **UID** | Numeric user ID that owns files | 1000 |
+| **PersistentVolume** | Kubernetes storage resource | PVC for a database |
+| **Backup / restore** | Copy data out and back | tar archive |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Volume** | Docker ki sambhali storage | notes-data |
+| **Named volume** | Chune hue naam wala volume | `-v pgdata:/var/lib/postgresql/data` |
+| **Anonymous volume** | Bila naam (random) volume | Dockerfile me VOLUME se bana |
+| **Bind mount** | Container me map host path | `-v "$PWD/site":/srv` |
+| **tmpfs mount** | Memory wala filesystem | `--tmpfs /scratch` |
+| **Mount point** | Jis path par storage nazar aaye | /data |
+| **Volume driver** | Storage dene wala plugin | local, NFS, cloud |
+| **Read-only mount** | Container parh sake, likh na sake | `:ro` |
+| **Read-only root filesystem** | Container apni files na likh sake | `--read-only` |
+| **UID** | Files ka malik numeric user ID | 1000 |
+| **PersistentVolume** | Kubernetes storage resource | database ka PVC |
+| **Backup / restore** | Data bahar copy aur wapas | tar archive |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Named volumes: data that outlives containers">
+
+<Tr>
+<En>
+`add_note` starts a throwaway Alpine container that appends a line to `/data/notes.txt` and prints how many lines the file has. It runs twice without a volume, then twice with the named volume `notes-data`, then a new container reads the file. Finally the volume is backed up to a tar file on the host, deleted, recreated and restored.
+</En>
+<Ur>
+`add_note` ek waqti Alpine container shuru karta jo `/data/notes.txt` me ek line jorta aur file ki lines ki tadad print karta. Ye volume ke baghair do dafa chalta, phir named volume `notes-data` ke saath do dafa, phir naya container file parhta. Aakhir me volume ka host par tar file me backup hota, delete hota, dobara banta aur restore hota.
+</Ur>
+</Tr>
+
+```bash
+docker volume rm -f notes-data >/dev/null 2>&1
+add_note() {   # $1 = extra docker run options, $2 = note text; appends to /data/notes.txt
+  docker run --rm $1 alpine:3.20 sh -c "mkdir -p /data && echo '$2' >> /data/notes.txt && wc -l < /data/notes.txt"
+}
+echo "== without a volume: each container starts from the image"
+echo "  container 1 wrote, notes now: $(add_note "" "buy milk")"
+echo "  container 2 wrote, notes now: $(add_note "" "call the bank")"
+
+echo "== with a named volume"
+docker volume create notes-data >/dev/null
+echo "  container 1 wrote, notes now: $(add_note "-v notes-data:/data" "buy milk")"
+echo "  container 2 wrote, notes now: $(add_note "-v notes-data:/data" "call the bank")"
+echo "  a brand-new container reads:"
+docker run --rm -v notes-data:/data:ro alpine:3.20 cat /data/notes.txt | sed 's/^/    /'
+echo "  volume driver: $(docker volume inspect notes-data --format '{{.Driver}}'), stored on the host under $(docker volume inspect notes-data --format '{{.Mountpoint}}' | sed 's#/[^/]*/_data$#/...#')"
+
+echo "== back up and restore the volume"
+docker run --rm -v notes-data:/data:ro -v "$PWD":/backup alpine:3.20 tar -czf /backup/notes-backup.tar.gz -C /data .
+echo "  backup file: $(ls notes-backup.tar.gz)"
+docker volume rm notes-data >/dev/null && echo "  volume deleted"
+docker volume create notes-data >/dev/null
+docker run --rm -v notes-data:/data -v "$PWD":/backup:ro alpine:3.20 tar -xzf /backup/notes-backup.tar.gz -C /data
+echo "  restored notes: $(docker run --rm -v notes-data:/data alpine:3.20 cat /data/notes.txt | paste -sd',')"
+docker volume rm notes-data >/dev/null
+```
+
+```text output
+== without a volume: each container starts from the image
+  container 1 wrote, notes now: 1
+  container 2 wrote, notes now: 1
+== with a named volume
+  container 1 wrote, notes now: 1
+  container 2 wrote, notes now: 2
+  a brand-new container reads:
+    buy milk
+    call the bank
+  volume driver: local, stored on the host under /var/lib/docker/volumes/...
+== back up and restore the volume
+  backup file: notes-backup.tar.gz
+  volume deleted
+  restored notes: buy milk,call the bank
+```
+
+<Happened>
+<Tr>
+<En>
+
+- Without a volume, both containers found an empty file and ended with **1 note**: each started fresh from the image, and the first container's note died with it.
+- With `-v notes-data:/data`, the second container saw the first one's note and ended with **2 notes**, and a brand-new container read both. The data lives in the **volume**, not in any container.
+- The `local` driver stores volumes under Docker's data directory on the host. You normally don't touch those files directly; you mount the volume into a container instead. Other drivers store volumes on NFS or cloud disks.
+- The backup used a short-lived container that mounted the volume **read-only** plus the current folder, and wrote a tar archive. After deleting and recreating the volume, the same pattern in reverse **restored** both notes.
+- For a running database, prefer its own backup tool (`pg_dump`, `mysqldump`) or stop it first; copying files while it writes can produce a corrupt backup.
+
+</En>
+<Ur>
+
+- Volume ke baghair dono containers ko khaali file mili aur dono **1 note** par khatam hue: har ek image se taaza shuru hua, aur pehle container ka note us ke saath mar gaya.
+- `-v notes-data:/data` ke saath doosre container ne pehle ka note dekha aur **2 notes** par khatam hua, aur bilkul naye container ne dono parhe. Data **volume** me rehta, kisi container me nahi.
+- `local` driver volumes host par Docker ki data directory me rakhta. Aam tor par aap un files ko seedha nahi chhoote; balke volume container me mount karte. Doosre drivers volumes NFS ya cloud disks par rakhte.
+- Backup ne kam umar container istemal kiya jo volume **read-only** plus maujooda folder mount karta, aur tar archive likhta. Volume delete aur dobara banane ke baad wohi pattern ulta chala kar dono notes **restore** hue.
+- Chalte database ke liye us ka apna backup tool (`pg_dump`, `mysqldump`) behtar, ya pehle use rokein; likhte waqt files copy karna kharab backup bana sakta.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Bind mounts, permissions, read-only and tmpfs">
+
+<Tr>
+<En>
+A Python web server container serves the host's `site` folder through a read-only bind mount, and the file is edited on the host while it runs. Then two containers try to write into the bind mount: one as the default root user, one as uid 1234. Last, a read-only config mount, a read-only root filesystem and a tmpfs mount are tested.
+</En>
+<Ur>
+Python web server container host ka `site` folder read-only bind mount se pesh karta, aur chalte hue file host par edit hoti. Phir do containers bind mount me likhne ki koshish karte: ek default root user ki tarah, ek uid 1234 ki tarah. Aakhir me read-only config mount, read-only root filesystem aur tmpfs mount test hote.
+</Ur>
+</Tr>
+
+```bash
+mkdir -p site config
+echo "<h1>Version 1</h1>" > site/index.html
+echo "mode=production" > config/app.conf
+
+echo "== bind mount: the container serves a folder from the host"
+docker rm -f web >/dev/null 2>&1
+docker run -d --name web -p 8090:8000 -v "$PWD/site":/srv:ro -w /srv python:3.13-slim python -m http.server 8000 >/dev/null
+until curl -s localhost:8090 >/dev/null; do sleep 0.3; done
+echo "  before edit: $(curl -s localhost:8090)"
+echo "<h1>Version 2, edited on the host</h1>" > site/index.html
+echo "  after edit:  $(curl -s localhost:8090)   (no rebuild, no restart)"
+docker rm -f web >/dev/null
+
+echo "== who owns files a container writes into a bind mount?"
+docker run --rm -v "$PWD/site":/out alpine:3.20 touch /out/as-default-user.txt
+echo "  written by the container's root user -> owner uid on the host: $(stat -c %u site/as-default-user.txt)"
+docker run --rm --user 1234:1234 -v "$PWD/site":/out alpine:3.20 touch /out/as-uid-1234.txt 2>&1 | sed 's/^/  uid 1234 in the container: /'
+
+echo "== read-only mounts and filesystems"
+docker run --rm -v "$PWD/config":/config:ro alpine:3.20 sh -c '{ cat /config/app.conf; echo x >> /config/app.conf; } 2>&1' | sed 's/^/  /'
+docker run --rm --read-only --tmpfs /scratch alpine:3.20 sh -c '
+  touch /new-file 2>&1 | sed "s/^/  /"
+  echo "temporary data" > /scratch/cache.txt && echo "  /scratch (tmpfs, in memory): $(cat /scratch/cache.txt)"
+  echo "  /scratch filesystem type: $(grep " /scratch " /proc/mounts | cut -d" " -f3)"'
+```
+
+```text output
+== bind mount: the container serves a folder from the host
+  before edit: <h1>Version 1</h1>
+  after edit:  <h1>Version 2, edited on the host</h1>   (no rebuild, no restart)
+== who owns files a container writes into a bind mount?
+  written by the container's root user -> owner uid on the host: 0
+  uid 1234 in the container: touch: /out/as-uid-1234.txt: Permission denied
+== read-only mounts and filesystems
+  mode=production
+  sh: can't create /config/app.conf: Read-only file system
+  touch: /new-file: Read-only file system
+  /scratch (tmpfs, in memory): temporary data
+  /scratch filesystem type: tmpfs
+```
+
+<Happened>
+<Tr>
+<En>
+
+- The edit on the host appeared in the container **immediately**, without rebuilding or restarting. This is the usual development setup: code on your machine, runtime in a container.
+- A file written by the container's **root** user is owned by **uid 0 on the host** too. In your own project folder that means root-owned files you may need `sudo` to delete.
+- The container running as **uid 1234** got **Permission denied**: the host folder belongs to another uid, and Linux checks numbers, not names. Fixes: run the container with your own uid (`--user "$(id -u):$(id -g)"`), change the folder's owner to the container's uid, or use a named volume instead of a bind mount.
+- The `:ro` config mount could be read but not changed, so a compromised app can't rewrite its own config.
+- With `--read-only`, the container couldn't create files anywhere, but the **tmpfs** at `/scratch` still accepted temporary data, held in memory. This combination is a strong hardening pattern for stateless services.
+
+</En>
+<Ur>
+
+- Host par edit container me **foran** nazar aaya, baghair rebuild ya restart. Ye aam development setup hai: code aap ki machine par, runtime container me.
+- Container ke **root** user ki likhi file host par bhi **uid 0** ki milkiyat hai. Apne project folder me iska matlab root wali files jinhe delete karne ke liye shayad `sudo` chahiye.
+- **uid 1234** ki tarah chalte container ko **Permission denied** mila: host folder kisi aur uid ka hai, aur Linux numbers check karta, naam nahi. Hal: container apni uid se chalayen (`--user "$(id -u):$(id -g)"`), folder ka malik container ki uid banayen, ya bind mount ke bajaye named volume istemal karein.
+- `:ro` config mount parha ja saka lekin badla nahi, to compromise hui app apni config dobara nahi likh sakti.
+- `--read-only` ke saath container kahin files nahi bana saka, lekin `/scratch` par **tmpfs** ne aarzi data qabool kiya, memory me rakha. Ye milap stateless services ke liye mazboot hardening pattern hai.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Database without a volume">
+
+```text
+docker run -d postgres:17-alpine
+... later: docker rm -f db && docker run -d postgres:17-alpine   # all data gone
+```
+
+</Bad>
+<Good title="Database data in a named volume">
+
+```text
+docker run -d -v pgdata:/var/lib/postgresql/data postgres:17-alpine
+# containers can be replaced; pgdata stays (and is backed up)
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Mounting more than needed, writable">
+
+```text
+docker run -v /:/host -v /var/run/docker.sock:/var/run/docker.sock myapp
+```
+
+</Bad>
+<Good title="Mount only what's needed, read-only where possible">
+
+```text
+docker run -v "$PWD/config/app.conf":/etc/app/app.conf:ro --read-only --tmpfs /tmp myapp
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **`docker compose down -v` or `docker volume prune`** without thinking: both delete volumes and their data.
+- **Never testing restores**: a backup you haven't restored is only a hope.
+- **Bind mounts in production** that tie containers to one host's folder layout.
+- **Ignoring the `VOLUME` instruction** in images, which silently creates anonymous volumes that pile up.
+- **Sharing one volume between two database containers**, which can corrupt the data.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- Soche baghair **`docker compose down -v` ya `docker volume prune`**: dono volumes aur un ka data delete karte.
+- **Restore kabhi test na karna**: jo backup aap ne restore nahi kiya woh sirf umeed hai.
+- **Production me bind mounts** jo containers ko ek host ke folder dhanche se bandh dete.
+- Images me **`VOLUME` hidayat nazar andaaz karna**, jo chupke se anonymous volumes banati jo jama hote rehte.
+- **Do database containers me ek volume share karna**, jo data kharab kar sakta.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Choose the right storage">
+
+<Tr>
+<En>
+For six kinds of data, decide between a named volume, a bind mount, tmpfs or baking it into the image, based on whether it must survive, is edited on the host, is temporary or is secret.
+</En>
+<Ur>
+Chhe qism ke data ke liye named volume, bind mount, tmpfs ya image me pakka karne me faisla karein, is bunyad par ke kya use bachna chahiye, host par edit hota, aarzi hai ya secret.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Pick the right kind of storage for each piece of container data
+def storage(item):
+    if item["secret"] and item["temporary"]:
+        return "tmpfs (in memory, never written to disk)"
+    if item["edited_on_host"]:
+        return "bind mount (read-only if the container shouldn't change it)"
+    if item["must_survive"]:
+        return "named volume (managed by Docker, back it up)"
+    if item["temporary"]:
+        return "tmpfs or the container's writable layer"
+    return "nothing: bake it into the image"
+
+data = {
+    "PostgreSQL data directory":    dict(must_survive=True,  edited_on_host=False, temporary=False, secret=False),
+    "source code during development": dict(must_survive=True,  edited_on_host=True,  temporary=False, secret=False),
+    "nginx config from the repo":   dict(must_survive=True,  edited_on_host=True,  temporary=False, secret=False),
+    "decrypted TLS key at runtime": dict(must_survive=False, edited_on_host=False, temporary=True,  secret=True),
+    "image thumbnails cache":       dict(must_survive=False, edited_on_host=False, temporary=True,  secret=False),
+    "compiled app binary":          dict(must_survive=False, edited_on_host=False, temporary=False, secret=False),
+}
+for name, item in data.items():
+    print(f"{name:<31} -> {storage(item)}")
+
+# PostgreSQL data directory       -> named volume (managed by Docker, back it up)
+# source code during development  -> bind mount (read-only if the container shouldn't change it)
+# nginx config from the repo      -> bind mount (read-only if the container shouldn't change it)
+# decrypted TLS key at runtime    -> tmpfs (in memory, never written to disk)
+# image thumbnails cache          -> tmpfs or the container's writable layer
+# compiled app binary             -> nothing: bake it into the image
+```
+
+The rule of thumb: code and dependencies go in the image, data that must survive goes in a volume, files you edit on the host use bind mounts mostly in development, and temporary or secret data stays in memory.
+
+</En>
+<Ur>
+
+```text
+# Pick the right kind of storage for each piece of container data
+def storage(item):
+    if item["secret"] and item["temporary"]:
+        return "tmpfs (in memory, never written to disk)"
+    if item["edited_on_host"]:
+        return "bind mount (read-only if the container shouldn't change it)"
+    if item["must_survive"]:
+        return "named volume (managed by Docker, back it up)"
+    if item["temporary"]:
+        return "tmpfs or the container's writable layer"
+    return "nothing: bake it into the image"
+
+data = {
+    "PostgreSQL data directory":    dict(must_survive=True,  edited_on_host=False, temporary=False, secret=False),
+    "source code during development": dict(must_survive=True,  edited_on_host=True,  temporary=False, secret=False),
+    "nginx config from the repo":   dict(must_survive=True,  edited_on_host=True,  temporary=False, secret=False),
+    "decrypted TLS key at runtime": dict(must_survive=False, edited_on_host=False, temporary=True,  secret=True),
+    "image thumbnails cache":       dict(must_survive=False, edited_on_host=False, temporary=True,  secret=False),
+    "compiled app binary":          dict(must_survive=False, edited_on_host=False, temporary=False, secret=False),
+}
+for name, item in data.items():
+    print(f"{name:<31} -> {storage(item)}")
+
+# PostgreSQL data directory       -> named volume (managed by Docker, back it up)
+# source code during development  -> bind mount (read-only if the container shouldn't change it)
+# nginx config from the repo      -> bind mount (read-only if the container shouldn't change it)
+# decrypted TLS key at runtime    -> tmpfs (in memory, never written to disk)
+# image thumbnails cache          -> tmpfs or the container's writable layer
+# compiled app binary             -> nothing: bake it into the image
+```
+
+Aam usool: code aur dependencies image me, bachne wala data volume me, host par edit hone wali files zyada tar development me bind mounts, aur aarzi ya secret data memory me.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Plan backup retention">
+
+<Tr>
+<En>
+A volume is backed up every day. Keep the last 7 daily backups plus one Sunday backup per week for 4 more weeks, and list what is kept and how many are deleted.
+</En>
+<Ur>
+Volume ka rozana backup hota. Aakhri 7 rozana backups plus mazeed 4 hafton ke liye har hafte ek Itwar ka backup rakhein, aur list karein kya rakha aur kitne delete hue.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Backup retention: keep the last 7 daily backups and one per week for 4 weeks
+from datetime import date, timedelta
+today = date(2026, 12, 10)
+backups = [today - timedelta(days=d) for d in range(0, 40)]    # one backup per day
+keep = set(backups[:7])                                         # last 7 days
+weeks_kept = 0
+for b in backups[7:]:
+    if b.weekday() == 6 and weeks_kept < 4:                     # Sundays, 4 weeks
+        keep.add(b); weeks_kept += 1
+deleted = [b for b in backups if b not in keep]
+print("keep:", ", ".join(d.isoformat() for d in sorted(keep, reverse=True)))
+print(f"delete {len(deleted)} backups, oldest kept {min(keep)}")
+
+# keep: 2026-12-10, 2026-12-09, 2026-12-08, 2026-12-07, 2026-12-06, 2026-12-05, 2026-12-04, 2026-11-29, 2026-11-22, 2026-11-15, 2026-11-08
+# delete 29 backups, oldest kept 2026-11-08
+```
+
+Eleven backups cover more than a month. Keep a copy off the host too (object storage in another region), because a backup on the same disk as the volume disappears with it.
+
+</En>
+<Ur>
+
+```text
+# Backup retention: keep the last 7 daily backups and one per week for 4 weeks
+from datetime import date, timedelta
+today = date(2026, 12, 10)
+backups = [today - timedelta(days=d) for d in range(0, 40)]    # one backup per day
+keep = set(backups[:7])                                         # last 7 days
+weeks_kept = 0
+for b in backups[7:]:
+    if b.weekday() == 6 and weeks_kept < 4:                     # Sundays, 4 weeks
+        keep.add(b); weeks_kept += 1
+deleted = [b for b in backups if b not in keep]
+print("keep:", ", ".join(d.isoformat() for d in sorted(keep, reverse=True)))
+print(f"delete {len(deleted)} backups, oldest kept {min(keep)}")
+
+# keep: 2026-12-10, 2026-12-09, 2026-12-08, 2026-12-07, 2026-12-06, 2026-12-05, 2026-12-04, 2026-11-29, 2026-11-22, 2026-11-15, 2026-11-08
+# delete 29 backups, oldest kept 2026-11-08
+```
+
+Gyarah backups ek mahine se zyada cover karte. Ek copy host se bahar bhi rakhein (doosre region me object storage), kyunke volume wali disk par backup us ke saath ghayab ho jata.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="What happens to data in a container's writable layer when the container is removed?">
+<Option>It is saved in the image</Option>
+<Option correct>It is lost</Option>
+<Option>It moves to a volume</Option>
+<Explanation>Use a volume for data that must survive.</Explanation>
+</Question>
+<Question q="Which mount type is recommended for database data?">
+<Option>tmpfs</Option>
+<Option correct>Named volume</Option>
+<Option>The writable layer</Option>
+<Explanation>Docker manages it and it outlives containers.</Explanation>
+</Question>
+<Question q="Why did the container running as uid 1234 get Permission denied?">
+<Option>Docker blocks bind mounts</Option>
+<Option correct>The host folder belongs to a different uid</Option>
+<Option>The disk was full</Option>
+<Explanation>Linux checks numeric user IDs.</Explanation>
+</Question>
+<Question q="Where does tmpfs data live?">
+<Option>On disk under /var/lib/docker</Option>
+<Option correct>In memory, until the container stops</Option>
+<Option>In the image</Option>
+<Explanation>Good for temporary and secret data.</Explanation>
+</Question>
+<Question q="How can you back up a named volume?">
+<Option>Copy the image</Option>
+<Option correct>Mount it in a temporary container and write a tar archive to a host folder</Option>
+<Option>docker volume prune</Option>
+<Explanation>Restore the same way in reverse.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Container filesystems are disposable; put data that must survive in a volume.
+- Named volumes for data, bind mounts for development and config, tmpfs for temporary or secret data.
+- Bind mounts use host user IDs, so match uids or use volumes to avoid permission errors.
+- Use :ro and --read-only to limit what a container can change.
+- Back up volumes, keep copies off the host and test restores.
+
+</En>
+<Ur>
+
+- Container filesystems waqti; bachne wala data volume me rakhein.
+- Data ke liye named volumes, development aur config ke liye bind mounts, aarzi ya secret data ke liye tmpfs.
+- Bind mounts host ke user IDs istemal karte, to permission errors se bachne ke liye uids milayen ya volumes.
+- Container kya badal sake mehdood karne ke liye :ro aur --read-only.
+- Volumes ka backup, host se bahar copies, aur restore test karein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about storage">
+
+**--mount syntax.** `--mount type=volume,src=pgdata,dst=/var/lib/postgresql/data` is more explicit than `-v` and fails if a bind-mount source doesn't exist, instead of silently creating it.
+
+**Volume pre-population.** When an empty named volume is mounted over a path that has files in the image, Docker copies those files into the volume first. Bind mounts never do this; they hide the image's files.
+
+**Docker Desktop.** On Mac and Windows, bind mounts cross from the host into the Linux VM, which can make file-heavy workloads slower than named volumes.
+
+**Kubernetes.** Pods request storage with a PersistentVolumeClaim; a StorageClass provisions a cloud disk automatically. StatefulSets give each replica its own volume.
+
+**Managed databases.** Services like Amazon RDS or Cloud SQL handle storage, backups and failover, which is often simpler than running databases in containers yourself.
+
+</DeepDive>
+
+<DeepDive title="Real world: the cleanup that deleted the database">
+
+A developer's laptop ran out of disk space, so they ran `docker system prune -a --volumes` to clean up. It freed 40 GB.
+
+It also deleted the named volume of a staging database that ran in Docker Compose on the same machine, used by the team for demos. There was no backup.
+
+What they changed:
+
+1. Shared databases moved from laptops to a managed database service.
+2. Local Compose volumes that matter get a nightly backup job.
+3. The team learned that `--volumes` and `down -v` delete data, and now prune without them.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Mount the minimum**: never mount `/`, the Docker socket or home directories unless you fully trust the container.
+- **Read-only by default**: `:ro` mounts and `--read-only` with tmpfs for writable paths.
+- **Secrets in tmpfs or a secrets mechanism**, never in volumes that get backed up and copied around.
+- **Encrypt backups** and restrict who can read them; they contain all your data.
+- **Watch file ownership** so containers don't create root-owned files on the host.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="What is the difference between a volume and a bind mount?">
+A volume is storage created and managed by Docker, independent of the host's folder layout and the recommended way to persist data. A bind mount maps a specific host path into the container, useful for development and config but tied to the host and its file permissions.
+</QA>
+
+<QA q="What happens to container data when a container is removed?">
+Data in the container's writable layer is deleted. Data in volumes or bind mounts remains.
+</QA>
+
+<QA q="When would you use tmpfs?">
+For temporary data that doesn't need to persist and for sensitive data that should never be written to disk, such as caches or decrypted keys.
+</QA>
+
+<QA q="How do you back up a Docker volume?">
+Run a temporary container that mounts the volume read-only and a host folder, and create an archive; or use the application's own backup tool, such as pg_dump for PostgreSQL.
+</QA>
+
+<QA q="Why do bind mounts cause permission problems?">
+Containers use numeric user IDs that map directly to the host's. If the container user's uid doesn't own or have access to the host folder, writes fail, and files created by root in the container are owned by root on the host.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Writable layer">Container's disposable filesystem layer.</Term>
+  <Term name="Volume">Docker-managed storage.</Term>
+  <Term name="Named volume">Volume with a chosen name.</Term>
+  <Term name="Anonymous volume">Volume with a generated name.</Term>
+  <Term name="Bind mount">Host path in a container.</Term>
+  <Term name="tmpfs">In-memory mount.</Term>
+  <Term name="Mount point">Path where storage appears.</Term>
+  <Term name="Volume driver">Storage backend plugin.</Term>
+  <Term name="Read-only mount">Mount without write access.</Term>
+  <Term name="Read-only root filesystem">Unwritable container filesystem.</Term>
+  <Term name="UID">Numeric user ID.</Term>
+  <Term name="Backup">Copy of data.</Term>
+  <Term name="Restore">Putting a backup back.</Term>
+  <Term name="PersistentVolume">Kubernetes storage resource.</Term>
+  <Term name="PersistentVolumeClaim">Request for Kubernetes storage.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Run PostgreSQL with a named volume, create a table, replace the container and check the table is still there.
+2. Back it up with `pg_dump` from a second container.
+3. Rewrite the bind-mount examples with `--mount` syntax.
+4. Run a container with `--user "$(id -u):$(id -g)"` and check who owns the files it writes.
+5. List anonymous volumes with `docker volume ls -f dangling=true`.
+
+</DeepDive>
+
+Next: **Container Networking**: how containers talk to each other and to the outside world.
