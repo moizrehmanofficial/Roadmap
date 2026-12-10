@@ -1,0 +1,749 @@
+---
+title: "Container Networking"
+summary: "A container gets its own network namespace: its own interfaces, IP address and ports. That isolation is useful, but apps need to talk: an API to its database, a browser to the web container, a container to the internet. Learn from zero how Docker networks work: the default bridge network, user-defined bridge networks with built-in DNS so containers reach each other by name, publishing ports to the host with -p and binding them to localhost, the host and none network modes, connecting a container to several networks to separate tiers, internal networks without outside access, overlay networks across hosts, and how Kubernetes Services build on the same ideas. See why container IP addresses should never be hard-coded, why EXPOSE doesn't publish anything, and why published ports can bypass a host firewall. Then put an API and a client on a user-defined network and call it by name, see the default bridge fail to resolve names, and publish a port to localhost only. Next build a frontend and a backend network where the web server can reach the database but the frontend cannot. Includes checking port mappings for conflicts and exposed databases, and spotting address ranges that collide with a company VPN. Verified with Docker Engine 29.10, python:3.13-slim and alpine:3.20."
+level: beginner
+minutes: 25
+prerequisites: ["Volumes and Persistent Data"]
+tags: ["devops", "docker", "networking", "dns", "ports"]
+---
+
+<BigIdea>
+<Tr>
+<En>
+Every container runs in its own **network namespace**, so it has its own network interfaces, IP address, routing table and ports. Docker connects these namespaces with **networks**. The most common kind is a **bridge** network: a virtual switch on the host, with each container plugged in through a virtual cable and given a private IP address. Docker starts with a **default bridge** (called `bridge`, on `docker0`), but containers there can only reach each other by IP. Create your own **user-defined bridge** (`docker network create shop-net`) and Docker adds an **embedded DNS server** at `127.0.0.11`, so containers on that network find each other **by name**: the API simply calls `http://db:5432`. Never hard-code container IPs; they change whenever a container is recreated. Containers can reach the outside world through the host (NAT), but nothing outside can reach a container unless you **publish** a port with `-p host_port:container_port`. `-p 8080:8000` listens on **every** host interface; `-p 127.0.0.1:8080:8000` only on localhost. `EXPOSE` in a Dockerfile is documentation only. A container can join **several networks**, which lets you separate tiers: the web server sits on both a frontend and a backend network, while the database is only on the backend. Other modes: `--network host` shares the host's network stack (no isolation, no port mapping), `--network none` has no network at all, `--internal` networks have no route outside, and **overlay** networks span several hosts in Swarm. Kubernetes uses different machinery but the same ideas: every pod has an IP and Services give stable names.
+</En>
+<Ur>
+Har container apne **network namespace** me chalta, to us ke apne network interfaces, IP address, routing table aur ports hote. Docker in namespaces ko **networks** se jorta. Sab se aam qism **bridge** network hai: host par virtual switch, jis me har container virtual cable se jurta aur private IP address paata. Docker **default bridge** (naam `bridge`, `docker0` par) ke saath shuru hota, lekin wahan containers ek doosre tak sirf IP se pohanch sakte. Apna **user-defined bridge** (`docker network create shop-net`) banayen to Docker `127.0.0.11` par **embedded DNS server** jorta, to us network ke containers ek doosre ko **naam se** dhoondte: API bas `http://db:5432` call karti. Container IPs kabhi hard-code na karein; container dobara banne par badal jate. Containers host ke zariye bahar ki duniya tak pohanch sakte (NAT), lekin bahar se koi container tak nahi pohanch sakta jab tak aap `-p host_port:container_port` se port **publish** na karein. `-p 8080:8000` host ke **har** interface par sunta; `-p 127.0.0.1:8080:8000` sirf localhost par. Dockerfile me `EXPOSE` sirf documentation hai. Container **kai networks** me shamil ho sakta, jis se tiers alag hote: web server frontend aur backend dono networks par, jabke database sirf backend par. Doosre modes: `--network host` host ka network stack share karta (na alehdgi, na port mapping), `--network none` me network bilkul nahi, `--internal` networks ka bahar raasta nahi, aur **overlay** networks Swarm me kai hosts par phaile. Kubernetes alag mashinri istemal karta lekin wohi khayalat: har pod ka IP aur Services mustaqil naam dete.
+</Ur>
+</Tr>
+</BigIdea>
+
+## At a glance
+
+<Glance>
+<What>
+<Tr>
+<En>
+
+| Network | DNS by name | Isolation | Use |
+| --- | --- | --- | --- |
+| **default bridge** | no | from host, shared with all default containers | quick tests |
+| **user-defined bridge** | yes | per network | apps on one host |
+| **host** | uses host's | none | max performance, special cases |
+| **none** | – | complete | batch jobs with no network |
+| **internal** | yes | no outside access | backends that must not reach the internet |
+| **overlay** | yes | per network, across hosts | Swarm clusters |
+
+</En>
+<Ur>
+
+| Network | Naam se DNS | Alehdgi | Istemal |
+| --- | --- | --- | --- |
+| **default bridge** | nahi | host se, saare default containers se mushtarak | jaldi tests |
+| **user-defined bridge** | haan | har network | ek host par apps |
+| **host** | host ka | koi nahi | zyada performance, khaas surat |
+| **none** | – | mukammal | bina network batch jobs |
+| **internal** | haan | bahar raasta nahi | backends jo internet tak na pohanchein |
+| **overlay** | haan | har network, hosts me | Swarm clusters |
+
+</Ur>
+</Tr>
+</What>
+<Why>
+<Tr>
+<En>
+
+- Names instead of IPs keep configuration stable as containers come and go.
+- Separate networks limit who can talk to sensitive services like databases.
+- Careful port publishing controls exactly what the outside world can reach.
+
+</En>
+<Ur>
+
+- IPs ke bajaye naam containers aane jaane par bhi configuration mustaqil rakhte.
+- Alag networks mehdood karte ke databases jaisi hassas services se kaun baat kare.
+- Ehtiyat se port publish karna tay karta ke bahar ki duniya kya pohanch sake.
+
+</Ur>
+</Tr>
+</Why>
+<When>
+<Tr>
+<En>
+
+| Goal | Command |
+| --- | --- |
+| containers talk by name | `docker network create app` + `--network app` |
+| reach a container from the host only | `-p 127.0.0.1:8080:8000` |
+| make a service public | `-p 80:8000` (behind a reverse proxy, ideally) |
+| keep the database private | backend network only, no `-p` |
+| attach a running container | `docker network connect backend web` |
+| inspect | `docker network ls`, `docker network inspect app`, `docker port web` |
+
+</En>
+<Ur>
+
+| Maqsad | Command |
+| --- | --- |
+| containers naam se baat karein | `docker network create app` + `--network app` |
+| sirf host se container tak | `-p 127.0.0.1:8080:8000` |
+| service public karna | `-p 80:8000` (behtar ho reverse proxy ke peeche) |
+| database private rakhna | sirf backend network, `-p` nahi |
+| chalta container jorna | `docker network connect backend web` |
+| jaanch | `docker network ls`, `docker network inspect app`, `docker port web` |
+
+</Ur>
+</Tr>
+</When>
+<How>
+<Tr>
+<En>
+
+```text
+docker network create frontend ; docker network create backend
+docker run -d --name db  --network backend  postgres:17-alpine          (no -p: private)
+docker run -d --name api --network backend  -e DB_HOST=db myapi          (reaches db by name)
+docker network connect frontend api
+docker run -d --name web --network frontend -p 80:8080 myweb             (only public entry)
+web -> api ok;  api -> db ok;  web -> db: name not found
+```
+
+</En>
+<Ur>
+
+```text
+docker network create frontend ; docker network create backend
+docker run -d --name db  --network backend  postgres:17-alpine          (no -p: private)
+docker run -d --name api --network backend  -e DB_HOST=db myapi          (reaches db by name)
+docker network connect frontend api
+docker run -d --name web --network frontend -p 80:8080 myweb             (only public entry)
+web -> api ok;  api -> db ok;  web -> db: name not found
+```
+
+</Ur>
+</Tr>
+</How>
+</Glance>
+
+## Picture it
+
+<Tr>
+<En>
+
+Think of **an office building's phone system**.
+
+- Each container is an **office with its own phone extension** (IP address and ports).
+- A **user-defined network** is a department with a **receptionist** (DNS): you just ask for "Accounts" and get connected, even if Accounts moved to a different room.
+- The **default bridge** is the lobby with no receptionist: you can call only if you know the exact extension number.
+- **Publishing a port** is giving an office a direct outside line. `127.0.0.1` means that line only works from inside the building's own security desk.
+- Someone in two departments (**two networks**) can pass messages between them, while the departments themselves can't call each other directly.
+
+</En>
+<Ur>
+
+**Daftari building ka phone nizam** socheyn.
+
+- Har container **apni phone extension wala daftar** hai (IP address aur ports).
+- **User-defined network** **receptionist** wala shoba hai (DNS): aap bas "Accounts" maangein aur jur jayen, chahe Accounts doosre kamre me chala gaya ho.
+- **Default bridge** bina receptionist lobby hai: call tab hi jab aap ko bilkul extension number maloom ho.
+- **Port publish karna** daftar ko bahar ki seedhi line dena hai. `127.0.0.1` ka matlab woh line sirf building ke apne security desk se chalti.
+- Do shobon me baitha shakhs (**do networks**) un ke darmiyan paigham pohancha sakta, jabke khud shobe ek doosre ko seedha call nahi kar sakte.
+
+</Ur>
+</Tr>
+
+## Words you'll see
+
+<Tr>
+<En>
+
+| Word | What it means | Example |
+| --- | --- | --- |
+| **Network namespace** | Container's own network stack | own IP and ports |
+| **Bridge network** | Virtual switch on one host | docker0 |
+| **User-defined network** | Bridge you create, with DNS | shop-net |
+| **Embedded DNS** | Docker's name server for containers | 127.0.0.11 |
+| **Publish a port** | Map a host port to a container port | -p 8085:8000 |
+| **Bind address** | Host interface a published port listens on | 127.0.0.1 |
+| **NAT** | Address translation for outgoing traffic | container -> internet |
+| **Host network** | Container shares the host's network | --network host |
+| **Internal network** | No route outside the host | --internal |
+| **Overlay network** | Network spanning several hosts | Swarm |
+| **veth pair** | Virtual cable between namespace and bridge | eth0 in container |
+| **Service discovery** | Finding services by name | db:5432 |
+
+</En>
+<Ur>
+
+| Lafz | Matlab | Misaal |
+| --- | --- | --- |
+| **Network namespace** | Container ka apna network stack | apna IP aur ports |
+| **Bridge network** | Ek host par virtual switch | docker0 |
+| **User-defined network** | Aap ka banaya, DNS wala bridge | shop-net |
+| **Embedded DNS** | Containers ke liye Docker ka name server | 127.0.0.11 |
+| **Publish a port** | Host port ko container port se map | -p 8085:8000 |
+| **Bind address** | Published port kis host interface par sune | 127.0.0.1 |
+| **NAT** | Bahar jati traffic ke liye pata badalna | container -> internet |
+| **Host network** | Container host ka network share kare | --network host |
+| **Internal network** | Host se bahar raasta nahi | --internal |
+| **Overlay network** | Kai hosts par phaila network | Swarm |
+| **veth pair** | Namespace aur bridge ke darmiyan virtual cable | container me eth0 |
+| **Service discovery** | Services naam se dhoondna | db:5432 |
+
+</Ur>
+</Tr>
+
+## Learn it step by step
+
+<Walkthrough>
+
+<Step title="Names, the default bridge and published ports">
+
+<Tr>
+<En>
+`serve` starts a tiny Python web server that replies with its own name, and `fetch` makes a request from a throwaway Alpine container. An API runs on the user-defined network `shop-net` and is called by name; another runs on the default bridge. Finally the API is published to the host, bound to localhost only.
+</En>
+<Ur>
+`serve` chhota Python web server shuru karta jo apne naam se jawab deta, aur `fetch` ek waqti Alpine container se request karta. Ek API user-defined network `shop-net` par chalti aur naam se call hoti; doosri default bridge par. Aakhir me API host par publish hoti, sirf localhost se bandhi.
+</Ur>
+</Tr>
+
+```bash
+cleanup() { docker rm -f api api-default client >/dev/null 2>&1; docker network rm shop-net >/dev/null 2>&1; }
+cleanup
+serve() {   # $1 = name, rest = docker options; a tiny HTTP server that names itself
+  docker run -d --name $1 "${@:2}" python:3.13-slim python -c "
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'hello from $1')
+    def log_message(self, *a): pass
+http.server.HTTPServer(('0.0.0.0', 8000), H).serve_forever()" >/dev/null
+  until docker exec $1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000')" 2>/dev/null; do sleep 0.3; done
+}
+fetch() { docker run --rm "${@:2}" alpine:3.20 wget -qO- -T 2 "$1" 2>&1 | head -1; }
+
+echo "== user-defined network: containers find each other by name"
+docker network create shop-net >/dev/null
+serve api --network shop-net
+echo "  client -> http://api:8000      : $(fetch http://api:8000 --network shop-net)"
+echo "  DNS server inside the container: $(docker run --rm --network shop-net alpine:3.20 grep nameserver /etc/resolv.conf)"
+
+echo "== default bridge network: no name resolution"
+serve api-default
+echo "  client -> http://api-default:8000: $(fetch http://api-default:8000)"
+
+echo "== publishing ports to the host"
+echo "  host -> localhost:8000 (not published): $(curl -s -m 2 localhost:8000 || echo 'connection refused')"
+docker rm -f api >/dev/null
+serve api --network shop-net -p 127.0.0.1:8085:8000
+echo "  host -> localhost:8085 (published)    : $(curl -s localhost:8085)"
+echo "  published as: $(docker port api)"
+cleanup
+```
+
+```text output
+== user-defined network: containers find each other by name
+  client -> http://api:8000      : hello from api
+  DNS server inside the container: nameserver 127.0.0.11
+== default bridge network: no name resolution
+  client -> http://api-default:8000: wget: bad address 'api-default:8000'
+== publishing ports to the host
+  host -> localhost:8000 (not published): connection refused
+  host -> localhost:8085 (published)    : hello from api
+  published as: 8000/tcp -> 127.0.0.1:8085
+```
+
+<Happened>
+<Tr>
+<En>
+
+- On `shop-net`, the client reached `http://api:8000` **by name**. Its `/etc/resolv.conf` points to **127.0.0.11**, Docker's embedded DNS, which answers with whatever IP the `api` container currently has.
+- On the default bridge, the same kind of request failed with **bad address**: no DNS for container names there. That's why apps should always run on a user-defined network.
+- Before publishing, `localhost:8000` on the host was **refused**: a container port is unreachable from outside unless published.
+- With `-p 127.0.0.1:8085:8000`, the host could reach the API on port 8085, but only from the machine itself. `docker port` confirms the mapping. Without `127.0.0.1`, the port would be open on every interface, including public ones.
+- Note that the container still listens on port 8000 inside its own namespace; publishing only adds a forwarding rule on the host.
+
+</En>
+<Ur>
+
+- `shop-net` par client ne `http://api:8000` **naam se** pohancha. Us ki `/etc/resolv.conf` **127.0.0.11** ki taraf ishara karti, Docker ka embedded DNS, jo `api` container ke maujooda IP se jawab deta.
+- Default bridge par wohi request **bad address** ke saath fail hui: wahan container naamon ka DNS nahi. Isi liye apps hamesha user-defined network par chalni chahiye.
+- Publish se pehle host par `localhost:8000` **refused** tha: publish kiye baghair container port bahar se pohanch se bahar.
+- `-p 127.0.0.1:8085:8000` ke saath host port 8085 par API tak pohancha, lekin sirf khud machine se. `docker port` mapping ki tasdeeq karta. `127.0.0.1` ke baghair port har interface par khula hota, public samet.
+- Note karein ke container ab bhi apne namespace me port 8000 par sunta; publish sirf host par forwarding rule jorta.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+<Step title="Separating tiers with two networks">
+
+<Tr>
+<En>
+Two networks are created: `frontend` and `backend`. The database runs only on `backend`. The web server starts on `frontend` and is then connected to `backend` as well. Requests are made from the web server to the database, and from a client on the frontend network to both.
+</En>
+<Ur>
+Do networks bante: `frontend` aur `backend`. Database sirf `backend` par chalta. Web server `frontend` par shuru ho kar phir `backend` se bhi jorta. Web server se database ko, aur frontend network ke client se dono ko requests hoti.
+</Ur>
+</Tr>
+
+```bash
+for c in web db; do docker rm -f $c >/dev/null 2>&1; done
+for n in frontend backend; do docker network rm $n >/dev/null 2>&1; docker network create $n >/dev/null; done
+serve() {   # $1 = name, rest = docker options; a tiny HTTP server that names itself
+  docker run -d --name $1 "${@:2}" python:3.13-slim python -c "
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'hello from $1')
+    def log_message(self, *a): pass
+http.server.HTTPServer(('0.0.0.0', 8000), H).serve_forever()" >/dev/null
+  until docker exec $1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000')" 2>/dev/null; do sleep 0.3; done
+}
+fetch() { docker run --rm "${@:2}" alpine:3.20 wget -qO- -T 2 "$1" 2>&1 | head -1; }
+
+serve db --network backend
+serve web --network frontend
+docker network connect backend web          # web joins both networks
+echo "networks: web -> $(docker inspect web --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' | xargs), db -> $(docker inspect db --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' | xargs)"
+echo "web -> db       : $(docker exec web python -c "import urllib.request; print(urllib.request.urlopen('http://db:8000').read().decode())")"
+echo "frontend client -> web: $(fetch http://web:8000 --network frontend)"
+echo "frontend client -> db : $(fetch http://db:8000 --network frontend)"
+for c in web db; do docker rm -f $c >/dev/null; done
+for n in frontend backend; do docker network rm $n >/dev/null; done
+```
+
+```text output
+networks: web -> backend frontend, db -> backend
+web -> db       : hello from db
+frontend client -> web: hello from web
+frontend client -> db : wget: bad address 'db:8000'
+```
+
+<Happened>
+<Tr>
+<En>
+
+- `web` is on **both** networks, `db` only on `backend`.
+- `web` reached `db` by name because they share the backend network.
+- A client on the frontend network could reach `web`, but `db` wasn't even resolvable: **bad address**. From the frontend's point of view, the database doesn't exist.
+- This is network segmentation inside one host: if the public-facing tier is compromised, the attacker can't connect straight to the database; they'd have to go through the web tier. The database also has no published port.
+- Docker Compose, the next lesson, builds exactly this from a few lines of YAML. In Kubernetes, NetworkPolicies play the same role.
+
+</En>
+<Ur>
+
+- `web` **dono** networks par, `db` sirf `backend` par.
+- `web` ne `db` ko naam se pohancha kyunke dono backend network share karte.
+- Frontend network ka client `web` tak pohancha, lekin `db` resolve bhi nahi hua: **bad address**. Frontend ki nazar se database maujood hi nahi.
+- Ye ek host ke andar network segmentation hai: agar public tier compromise ho, hamla karne wala seedha database se nahi jur sakta; use web tier se guzarna parega. Database ka koi published port bhi nahi.
+- Docker Compose YAML ki chand lines se bilkul yahi banata. Kubernetes me NetworkPolicies yahi kirdar ada karti.
+
+</Ur>
+</Tr>
+</Happened>
+
+</Step>
+
+</Walkthrough>
+
+## Common mistakes
+
+<Compare>
+<Bad title="Hard-coded IPs on the default bridge">
+
+```text
+docker run -d --name db postgres:17-alpine
+docker run -d -e DB_HOST=172.17.0.2 myapi        # breaks when db is recreated
+```
+
+</Bad>
+<Good title="Names on a user-defined network">
+
+```text
+docker network create app
+docker run -d --name db  --network app postgres:17-alpine
+docker run -d --network app -e DB_HOST=db myapi
+```
+
+</Good>
+</Compare>
+
+<Compare>
+<Bad title="Database published to the world">
+
+```text
+docker run -d -p 5432:5432 postgres:17-alpine     # open on every interface
+```
+
+</Bad>
+<Good title="Private database, local access when needed">
+
+```text
+docker run -d --network backend postgres:17-alpine            # no -p
+# need it from your laptop? -p 127.0.0.1:5432:5432
+```
+
+</Good>
+</Compare>
+
+<Tr>
+<En>
+
+More mistakes to avoid:
+
+- **Thinking EXPOSE publishes a port**; only `-p` (or Compose `ports:`) does.
+- **Using `localhost` inside a container to reach another container**; localhost is the container itself. Use the other container's name.
+- **Expecting a host firewall like ufw to block published ports**; Docker's rules can bypass it.
+- **`--network host` by default**, which removes isolation and causes port clashes.
+- **Docker address ranges overlapping company networks or VPNs**, making some internal sites unreachable.
+
+</En>
+<Ur>
+
+Bachne wali mazeed ghaltiyan:
+
+- **Ye samajhna ke EXPOSE port publish karta**; sirf `-p` (ya Compose `ports:`) karta.
+- **Doosre container tak pohanchne ke liye container ke andar `localhost`**; localhost khud container hai. Doosre container ka naam istemal karein.
+- **Ummeed ke ufw jaisa host firewall published ports rokega**; Docker ke rules use bypass kar sakte.
+- **Default me `--network host`**, jo alehdgi hatata aur port takraao paida karta.
+- **Docker address ranges ka company networks ya VPNs se takraana**, jis se kuch andaruni sites pohanch se bahar.
+
+</Ur>
+</Tr>
+
+## Try it yourself
+
+<Challenge title="Check port mappings">
+
+<Tr>
+<En>
+For five services and their `-p` mappings, report host port conflicts and sensitive services (databases, admin panels) published on every interface.
+</En>
+<Ur>
+Paanch services aur un ki `-p` mappings ke liye host port takraao aur har interface par publish hassas services (databases, admin panels) report karein.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Check -p port mappings: host port conflicts and services exposed on every interface
+mappings = {
+    "web":      ["80:8000", "443:8443"],
+    "api":      ["127.0.0.1:8080:8000"],
+    "admin":    ["8080:9000"],
+    "postgres": ["5432:5432"],
+    "redis":    ["127.0.0.1:6379:6379"],
+}
+used = {}
+for name, specs in mappings.items():
+    for spec in specs:
+        parts = spec.split(":")
+        ip, host_port, cport = (parts if len(parts) == 3 else ["0.0.0.0", *parts])
+        key = (host_port, ip)
+        clash = [n for (p, i), n in used.items() if p == host_port and (i == ip or "0.0.0.0" in (i, ip))]
+        if clash:
+            print(f"CONFLICT  {name}: host port {host_port} already used by {clash[0]}")
+        used[key] = name
+        if ip == "0.0.0.0" and name in ("postgres", "redis", "admin"):
+            print(f"EXPOSED   {name}: {host_port} open on every interface; bind to 127.0.0.1 or don't publish")
+print(f"checked {sum(len(v) for v in mappings.values())} mappings")
+
+# CONFLICT  admin: host port 8080 already used by api
+# EXPOSED   admin: 8080 open on every interface; bind to 127.0.0.1 or don't publish
+# EXPOSED   postgres: 5432 open on every interface; bind to 127.0.0.1 or don't publish
+# checked 6 mappings
+```
+
+Docker itself would refuse the conflicting container at start-up, but the exposure is silent: PostgreSQL and the admin panel would answer anyone who can reach the server. Bind them to `127.0.0.1` or don't publish them at all.
+
+</En>
+<Ur>
+
+```text
+# Check -p port mappings: host port conflicts and services exposed on every interface
+mappings = {
+    "web":      ["80:8000", "443:8443"],
+    "api":      ["127.0.0.1:8080:8000"],
+    "admin":    ["8080:9000"],
+    "postgres": ["5432:5432"],
+    "redis":    ["127.0.0.1:6379:6379"],
+}
+used = {}
+for name, specs in mappings.items():
+    for spec in specs:
+        parts = spec.split(":")
+        ip, host_port, cport = (parts if len(parts) == 3 else ["0.0.0.0", *parts])
+        key = (host_port, ip)
+        clash = [n for (p, i), n in used.items() if p == host_port and (i == ip or "0.0.0.0" in (i, ip))]
+        if clash:
+            print(f"CONFLICT  {name}: host port {host_port} already used by {clash[0]}")
+        used[key] = name
+        if ip == "0.0.0.0" and name in ("postgres", "redis", "admin"):
+            print(f"EXPOSED   {name}: {host_port} open on every interface; bind to 127.0.0.1 or don't publish")
+print(f"checked {sum(len(v) for v in mappings.values())} mappings")
+
+# CONFLICT  admin: host port 8080 already used by api
+# EXPOSED   admin: 8080 open on every interface; bind to 127.0.0.1 or don't publish
+# EXPOSED   postgres: 5432 open on every interface; bind to 127.0.0.1 or don't publish
+# checked 6 mappings
+```
+
+Docker khud takraane wala container start par rad karta, lekin khulapan khamosh hai: PostgreSQL aur admin panel har us shakhs ko jawab dete jo server tak pohanch sake. Inhe `127.0.0.1` se bandhein ya bilkul publish na karein.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+<Challenge title="Spot address range collisions">
+
+<Tr>
+<En>
+Split an example Docker address pool into /24 networks and check which overlap the office LAN, a VPN or a datacenter range.
+</En>
+<Ur>
+Misaali Docker address pool ko /24 networks me baantein aur check karein kaun se office LAN, VPN ya datacenter range se takraate.
+</Ur>
+</Tr>
+
+<Solution>
+
+<Tr>
+<En>
+
+```text
+# Do Docker's network ranges collide with the company network?
+import ipaddress
+docker_pool = ipaddress.ip_network("172.17.0.0/16")   # example pool split into /24 networks
+docker_networks = list(docker_pool.subnets(new_prefix=24))[:5]
+company = {"office LAN": "10.20.0.0/16", "VPN": "172.17.32.0/20", "datacenter": "192.168.10.0/24"}
+print(f"one /16 pool holds {2 ** (24 - 16)} networks of /24 (254 containers each)")
+for net in docker_networks:
+    clashes = [name for name, cidr in company.items() if net.overlaps(ipaddress.ip_network(cidr))]
+    print(f"  {net}: {'clashes with ' + ', '.join(clashes) if clashes else 'ok'}")
+vpn = ipaddress.ip_network(company["VPN"])
+bad = sum(1 for n in docker_pool.subnets(new_prefix=24) if n.overlaps(vpn))
+print(f"{bad} of the pool's /24 networks overlap the VPN; set default-address-pools in daemon.json")
+
+# one /16 pool holds 256 networks of /24 (254 containers each)
+#   172.17.0.0/24: ok
+#   172.17.1.0/24: ok
+#   172.17.2.0/24: ok
+#   172.17.3.0/24: ok
+#   172.17.4.0/24: ok
+# 16 of the pool's /24 networks overlap the VPN; set default-address-pools in daemon.json
+```
+
+When a Docker network overlaps the VPN, traffic meant for company servers goes to the local bridge instead and those servers seem "down". Set `default-address-pools` in Docker's `daemon.json` to ranges your organisation doesn't use.
+
+</En>
+<Ur>
+
+```text
+# Do Docker's network ranges collide with the company network?
+import ipaddress
+docker_pool = ipaddress.ip_network("172.17.0.0/16")   # example pool split into /24 networks
+docker_networks = list(docker_pool.subnets(new_prefix=24))[:5]
+company = {"office LAN": "10.20.0.0/16", "VPN": "172.17.32.0/20", "datacenter": "192.168.10.0/24"}
+print(f"one /16 pool holds {2 ** (24 - 16)} networks of /24 (254 containers each)")
+for net in docker_networks:
+    clashes = [name for name, cidr in company.items() if net.overlaps(ipaddress.ip_network(cidr))]
+    print(f"  {net}: {'clashes with ' + ', '.join(clashes) if clashes else 'ok'}")
+vpn = ipaddress.ip_network(company["VPN"])
+bad = sum(1 for n in docker_pool.subnets(new_prefix=24) if n.overlaps(vpn))
+print(f"{bad} of the pool's /24 networks overlap the VPN; set default-address-pools in daemon.json")
+
+# one /16 pool holds 256 networks of /24 (254 containers each)
+#   172.17.0.0/24: ok
+#   172.17.1.0/24: ok
+#   172.17.2.0/24: ok
+#   172.17.3.0/24: ok
+#   172.17.4.0/24: ok
+# 16 of the pool's /24 networks overlap the VPN; set default-address-pools in daemon.json
+```
+
+Jab Docker network VPN se takraaye, company servers ke liye traffic local bridge par chali jati aur woh servers "band" lagte. Docker ki `daemon.json` me `default-address-pools` ko aisi ranges par set karein jo aap ki tanzeem istemal nahi karti.
+
+</Ur>
+</Tr>
+
+</Solution>
+
+</Challenge>
+
+## Quick quiz
+
+<Quiz>
+<Question q="How do containers on a user-defined network reach each other?">
+<Option>Only by IP address</Option>
+<Option correct>By container name through Docker's DNS</Option>
+<Option>Through the host's /etc/hosts</Option>
+<Explanation>The embedded DNS server is at 127.0.0.11.</Explanation>
+</Question>
+<Question q="What does -p 127.0.0.1:8080:8000 do?">
+<Option>Publishes 8080 to the internet</Option>
+<Option correct>Forwards host port 8080 on localhost only to container port 8000</Option>
+<Option>Changes the container's port</Option>
+<Explanation>The bind address limits who can connect.</Explanation>
+</Question>
+<Question q="Inside a container, what does localhost mean?">
+<Option>The host machine</Option>
+<Option correct>The container itself</Option>
+<Option>The database container</Option>
+<Explanation>Use container names for other containers.</Explanation>
+</Question>
+<Question q="How can a web server reach a database that the frontend can't?">
+<Option>Publish the database port</Option>
+<Option correct>Put web on both networks and the database only on the backend</Option>
+<Option>Use the default bridge</Option>
+<Explanation>Network membership controls reachability.</Explanation>
+</Question>
+<Question q="What does --network host do?">
+<Option>Creates a new isolated network</Option>
+<Option correct>Shares the host's network stack with no isolation</Option>
+<Option>Disables networking</Option>
+<Explanation>Ports bind directly on the host.</Explanation>
+</Question>
+</Quiz>
+
+## Remember
+
+<Takeaways>
+<Tr>
+<En>
+
+- Each container has its own network namespace; Docker networks connect them.
+- Use user-defined networks so containers find each other by name; never hard-code IPs.
+- Nothing is reachable from outside without -p; bind to 127.0.0.1 unless it must be public.
+- Use several networks to separate tiers and keep databases private.
+- Watch for firewall bypass and address range collisions on hosts.
+
+</En>
+<Ur>
+
+- Har container ka apna network namespace; Docker networks unhe jorte.
+- User-defined networks istemal karein taa ke containers naam se milein; IPs kabhi hard-code nahi.
+- -p ke baghair bahar se kuch nahi pohanchta; public na ho to 127.0.0.1 se bandhein.
+- Tiers alag karne aur databases private rakhne ke liye kai networks.
+- Hosts par firewall bypass aur address range takraao par nazar rakhein.
+
+</Ur>
+</Tr>
+</Takeaways>
+
+## Go deeper
+
+<Tr>
+<En>
+The sections below are for when you're comfortable with the basics, or getting ready for interviews.
+</En>
+<Ur>
+Neeche ke hisse tab ke liye hain jab basics achi tarah samajh aa jayen, ya interview ki tayyari ho.
+</Ur>
+</Tr>
+
+<DeepDive title="More about container networking">
+
+**Under the hood.** Docker creates a Linux bridge, a veth pair per container, and iptables or nftables rules for NAT and port forwarding.
+
+**Network aliases.** `--network-alias search` gives a container extra DNS names; several containers with the same alias get simple round-robin DNS.
+
+**Reaching the host from a container.** Docker Desktop provides `host.docker.internal`; on Linux add `--add-host=host.docker.internal:host-gateway`.
+
+**IPv6.** Networks can be created with `--ipv6` and an IPv6 subnet.
+
+**Kubernetes.** Every pod gets a cluster-wide IP through a CNI plugin; Services provide stable virtual IPs and DNS names; NetworkPolicies restrict traffic between pods.
+
+</DeepDive>
+
+<DeepDive title="Real world: the database on the internet">
+
+A startup ran PostgreSQL in Docker on a cloud server with `-p 5432:5432` so developers could connect from their laptops. The server's ufw firewall only allowed ports 22, 80 and 443, so the team assumed the database was safe.
+
+Docker's iptables rules bypassed ufw, and automated scanners found the open port within hours. A weak password let an attacker in.
+
+What they changed:
+
+1. The database port is no longer published; the app reaches it over a private Docker network.
+2. Developers connect through an SSH tunnel to `127.0.0.1`.
+3. Cloud-level security groups block everything but 22, 80 and 443, independently of the host.
+
+</DeepDive>
+
+<DeepDive title="Security lens">
+
+- **Publish as little as possible**, and bind admin and database ports to `127.0.0.1`.
+- **Cloud security groups or network firewalls** in front of hosts, because Docker's rules can bypass host firewalls.
+- **Segment networks** so only the services that need a database can reach it; use `--internal` for backends that need no internet.
+- **Avoid `--network host`** for untrusted containers.
+- **Encrypt traffic** between services that cross hosts, for example with TLS or a service mesh.
+
+</DeepDive>
+
+<DeepDive title="Interview questions">
+
+<QA q="How do containers communicate on the same host?">
+Through a Docker network, usually a user-defined bridge, where each container gets an IP and Docker's embedded DNS resolves container names, so they connect using names and container ports.
+</QA>
+
+<QA q="What is the difference between EXPOSE and -p?">
+EXPOSE only documents which port the app uses. -p publishes a container port on a host port so it can be reached from outside.
+</QA>
+
+<QA q="Why can't containers on the default bridge resolve each other's names?">
+The default bridge doesn't use Docker's embedded DNS for container names; only user-defined networks provide automatic name resolution.
+</QA>
+
+<QA q="When would you use host networking?">
+When a container needs maximum network performance or must see the host's interfaces directly, such as some monitoring tools, accepting the loss of isolation and the risk of port conflicts.
+</QA>
+
+<QA q="How would you prevent a frontend container from reaching the database?">
+Put the database on a backend-only network, connect only the services that need it to that network, and don't publish the database port.
+</QA>
+
+</DeepDive>
+
+<DeepDive title="All key terms">
+
+<Terms>
+  <Term name="Network namespace">Isolated network stack.</Term>
+  <Term name="Bridge network">Virtual switch on a host.</Term>
+  <Term name="Default bridge">Docker's built-in bridge.</Term>
+  <Term name="User-defined network">Custom bridge with DNS.</Term>
+  <Term name="Embedded DNS">Docker's container name server.</Term>
+  <Term name="Publish">Map a host port to a container port.</Term>
+  <Term name="Bind address">Interface a port listens on.</Term>
+  <Term name="NAT">Address translation.</Term>
+  <Term name="Host network">Shared host network stack.</Term>
+  <Term name="None network">No networking.</Term>
+  <Term name="Internal network">No outside route.</Term>
+  <Term name="Overlay network">Multi-host network.</Term>
+  <Term name="veth pair">Virtual ethernet cable.</Term>
+  <Term name="Network alias">Extra DNS name.</Term>
+  <Term name="NetworkPolicy">Kubernetes traffic rules.</Term>
+</Terms>
+
+</DeepDive>
+
+<DeepDive title="More practice">
+
+1. Give two containers the same `--network-alias` and request the alias several times.
+2. Create an `--internal` network and try to reach the internet from it.
+3. Run `docker network inspect shop-net` and find each container's IP.
+4. Reach a service on the host from a container with `host-gateway`.
+5. List the iptables NAT rules Docker created for a published port.
+
+</DeepDive>
+
+Next: **Docker Compose**: describing several containers, their networks and volumes in one file.
